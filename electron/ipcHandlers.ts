@@ -237,6 +237,33 @@ export function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('file:save-html-dialog', async (_event, defaultName: string, htmlContent: string) => {
+    const baseName = defaultName.trim().replace(/\.(md|markdown|mdx|txt|html?)$/i, '') || 'document';
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      title: 'HTML로 내보내기',
+      defaultPath: `${baseName}.html`,
+      filters: [{ name: 'HTML 문서', extensions: ['html', 'htm'] }],
+    });
+
+    if (canceled || !filePath) {
+      return { ok: false, canceled: true };
+    }
+
+    try {
+      await fs.writeFile(filePath, htmlContent, 'utf-8');
+      return {
+        ok: true,
+        filePath,
+        name: path.basename(filePath),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'HTML 파일 저장에 실패했습니다.',
+      };
+    }
+  });
+
   ipcMain.handle('folder:create-file', async (_event, folderPath: string, fileName: string) => {
     const cleanName = path.basename(fileName.trim());
     if (!cleanName) {

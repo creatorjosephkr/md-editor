@@ -58,7 +58,7 @@
 ## 설치 및 실행
 
 ### macOS 설치
-1. [Releases](https://github.com/creatorjosephkr/md-editor/releases) 페이지에서 `Meok-1.0.0-macOS-arm64.dmg` 파일을 다운로드합니다.
+1. [Releases](https://github.com/creatorjosephkr/md-editor/releases) 페이지에서 `Meok-1.1.0-macOS-arm64.dmg` 파일을 다운로드합니다.
 2. DMG를 열고 **Meok**을 **응용 프로그램(Applications)** 폴더로 끌어다 설치합니다. (Finder 및 Dock에는 **먹(Meok)**으로 표시됩니다.)
 
 ### 소스 코드에서 실행 및 빌드

@@ -1,3 +1,4 @@
+import type { DocumentTheme } from '../types/print';
 import type { RenderedMarkdownResult } from './markdown';
 
 function escapeHtml(value: string): string {
@@ -54,4 +55,83 @@ export function resolveDocumentTitle(
     return h1.text.trim();
   }
   return fallbackFileName.replace(/\.(md|markdown|mdx|txt)$/i, '') || '제목 없음';
+}
+
+function collectDocumentStyles(): string {
+  if (typeof document === 'undefined' || !document.styleSheets) {
+    return '';
+  }
+
+  const collected: string[] = [];
+  for (const sheet of Array.from(document.styleSheets)) {
+    try {
+      const rules = sheet.cssRules;
+      if (!rules) continue;
+      for (const rule of Array.from(rules)) {
+        const text = rule.cssText;
+        if (
+          text.includes('.md-doc') ||
+          text.includes('.katex') ||
+          text.includes('.hljs') ||
+          text.includes('.doc-frontmatter') ||
+          text.includes('.mermaid')
+        ) {
+          collected.push(text);
+        }
+      }
+    } catch {
+      // Skip cross-origin stylesheets that disallow cssRules access
+    }
+  }
+  return collected.join('\n');
+}
+
+export interface StandaloneHtmlOptions {
+  title: string;
+  bodyHtml: string;
+  docTheme: DocumentTheme;
+  fontSize: number;
+  lineHeight: number;
+}
+
+export function buildStandaloneHtmlDocument({
+  title,
+  bodyHtml,
+  docTheme,
+  fontSize,
+  lineHeight,
+}: StandaloneHtmlOptions): string {
+  const embeddedStyles = collectDocumentStyles();
+
+  return `<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+      color: #1e293b;
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Segoe UI", sans-serif;
+    }
+    .export-container {
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    .copy-code-btn { display: none !important; }
+${embeddedStyles}
+  </style>
+</head>
+<body>
+  <main class="export-container md-doc theme-${escapeHtml(docTheme)}" style="--doc-font-size: ${fontSize}px; --doc-line-height: ${lineHeight};">
+    ${bodyHtml}
+  </main>
+</body>
+</html>
+`;
 }

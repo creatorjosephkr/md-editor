@@ -8,7 +8,11 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
-import { buildDocumentHtmlFragment, resolveDocumentTitle } from './lib/documentHtml';
+import {
+  buildDocumentHtmlFragment,
+  buildStandaloneHtmlDocument,
+  resolveDocumentTitle,
+} from './lib/documentHtml';
 import { renderMarkdown } from './lib/markdown';
 import { useAppStore } from './store/useAppStore';
 import type { TocItem } from './types/document';
@@ -35,7 +39,10 @@ export function App() {
   const [splitRatio, setSplitRatio] = useState<number>(0.5);
   const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const [editorCopied, setEditorCopied] = useState<boolean>(false);
+  const [previewCopied, setPreviewCopied] = useState<boolean>(false);
   const dragDepthRef = useRef<number>(0);
+  const lastFocusedPaneRef = useRef<'editor' | 'preview'>('editor');
 
   const rendered = useMemo(
     () =>
@@ -97,6 +104,78 @@ export function App() {
     }
   }, [docTitle, rendered, store]);
 
+  const handleCopySource = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(activeTab.content);
+      setEditorCopied(true);
+      window.setTimeout(() => setEditorCopied(false), 1500);
+      store.showToast('마크다운 원문을 복사했습니다.', 'success');
+    } catch {
+      store.showToast('클립보드 복사에 실패했습니다.', 'error');
+    }
+  }, [activeTab.content, store]);
+
+  const handleCopyPreview = useCallback(async () => {
+    const content = previewRef.current?.getRenderedContent();
+    if (!content) return;
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+        const htmlBlob = new Blob([content.html], { type: 'text/html' });
+        const textBlob = new Blob([content.text], { type: 'text/plain' });
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/html': htmlBlob,
+            'text/plain': textBlob,
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(content.text);
+      }
+      setPreviewCopied(true);
+      window.setTimeout(() => setPreviewCopied(false), 1500);
+      store.showToast('미리보기 내용을 복사했습니다.', 'success');
+    } catch {
+      try {
+        await navigator.clipboard.writeText(content.text);
+        setPreviewCopied(true);
+        window.setTimeout(() => setPreviewCopied(false), 1500);
+        store.showToast('미리보기 내용을 복사했습니다.', 'success');
+      } catch {
+        store.showToast('클립보드 복사에 실패했습니다.', 'error');
+      }
+    }
+  }, [store]);
+
+  const handleExportHtml = useCallback(async () => {
+    const bodyHtml = previewRef.current?.getRenderedHtml() ?? buildDocumentHtmlFragment(rendered);
+    const htmlDoc = buildStandaloneHtmlDocument({
+      title: docTitle,
+      bodyHtml,
+      docTheme: store.docTheme,
+      fontSize: store.printSettings.fontSize,
+      lineHeight: store.printSettings.lineHeight,
+    });
+
+    if (!window.electronAPI) {
+      const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${docTitle}.html`;
+      a.click();
+      URL.revokeObjectURL(url);
+      store.showToast('HTML 파일을 내보냈습니다.', 'success');
+      return;
+    }
+
+    const result = await window.electronAPI.saveHtmlAsDialog(docTitle, htmlDoc);
+    if (result.ok && result.filePath) {
+      store.showToast(`HTML 저장 완료 (UTF-8): ${result.filePath}`, 'success');
+    } else if (!result.canceled && result.error) {
+      store.showToast(result.error, 'error');
+    }
+  }, [docTitle, rendered, store]);
+
   // Menu actions & OS open-file listener
   useEffect(() => {
     const api = window.electronAPI;
@@ -149,6 +228,22 @@ export function App() {
         case 'toggle-ui-theme':
           store.toggleUiTheme();
           break;
+        case 'select-all': {
+          const activeEl = document.activeElement;
+          if (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) {
+            activeEl.select();
+            break;
+          }
+          if (
+            store.viewMode === 'preview' ||
+            (store.viewMode === 'split' && lastFocusedPaneRef.current === 'preview')
+          ) {
+            previewRef.current?.selectAll();
+          } else if (store.viewMode === 'editor' || store.viewMode === 'split') {
+            editorRef.current?.selectAll();
+          }
+          break;
+        }
       }
     };
 
@@ -352,12 +447,22 @@ export function App() {
             <>
               {showEditor && (
                 <section
+                  onMouseDown={() => {
+                    lastFocusedPaneRef.current = 'editor';
+                  }}
+                  onFocusCapture={() => {
+                    lastFocusedPaneRef.current = 'editor';
+                  }}
                   className="flex min-w-0 flex-col overflow-hidden"
                   style={{
                     width: showPreview ? `${splitRatio * 100}%` : '100%',
                   }}
                 >
-                  <EditorToolbar onAction={(action) => void handleToolbarAction(action)} />
+                  <EditorToolbar
+                    copied={editorCopied}
+                    onAction={(action) => void handleToolbarAction(action)}
+                    onCopySource={() => void handleCopySource()}
+                  />
                   <div className="min-h-0 flex-1">
                     <MarkdownEditor
                       ref={editorRef}
@@ -384,6 +489,12 @@ export function App() {
 
               {showPreview && (
                 <section
+                  onMouseDown={() => {
+                    lastFocusedPaneRef.current = 'preview';
+                  }}
+                  onFocusCapture={() => {
+                    lastFocusedPaneRef.current = 'preview';
+                  }}
                   className="min-w-0 flex-1 overflow-hidden"
                   style={{
                     width: showEditor ? `${(1 - splitRatio) * 100}%` : '100%',
@@ -396,8 +507,14 @@ export function App() {
                     uiTheme={store.uiTheme}
                     fontSize={store.printSettings.fontSize}
                     lineHeight={store.printSettings.lineHeight}
+                    copied={previewCopied}
                     onToggleTask={store.toggleTaskAtLine}
                     onScrollRatio={showEditor ? handlePreviewScrollRatio : undefined}
+                    onCopyPreview={() => void handleCopyPreview()}
+                    onExportHtml={() => void handleExportHtml()}
+                    onFocusPane={() => {
+                      lastFocusedPaneRef.current = 'preview';
+                    }}
                   />
                 </section>
               )}

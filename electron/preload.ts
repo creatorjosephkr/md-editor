@@ -11,6 +11,8 @@ const api: ElectronAPI = {
   writeFile: (filePath: string, content: string) => ipcRenderer.invoke('file:write', filePath, content),
   saveFileAsDialog: (defaultName: string, content: string) =>
     ipcRenderer.invoke('file:save-as-dialog', defaultName, content),
+  saveHtmlAsDialog: (defaultName: string, htmlContent: string) =>
+    ipcRenderer.invoke('file:save-html-dialog', defaultName, htmlContent),
   createFileInFolder: (folderPath: string, fileName: string) =>
     ipcRenderer.invoke('folder:create-file', folderPath, fileName),
   pickImageDialog: (baseDir: string | null) => ipcRenderer.invoke('file:pick-image', baseDir),

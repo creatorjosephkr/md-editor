@@ -95,7 +95,11 @@ export function buildAppMenu(): void {
         { role: 'cut', label: '오려두기' },
         { role: 'copy', label: '복사' },
         { role: 'paste', label: '붙여넣기' },
-        { role: 'selectAll', label: '전체 선택' },
+        {
+          label: '전체 선택',
+          accelerator: 'CmdOrCtrl+A',
+          click: () => sendAction('select-all'),
+        },
       ],
     },
     {

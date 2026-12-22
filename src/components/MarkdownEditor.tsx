@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll as cmSelectAll } from '@codemirror/commands';
 import { search, searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState } from '@codemirror/state';
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
@@ -11,6 +11,7 @@ export interface MarkdownEditorHandle {
   insertText: (text: string) => void;
   scrollToLine: (line: number) => void;
   setScrollRatio: (ratio: number) => void;
+  selectAll: () => void;
   focus: () => void;
 }
 
@@ -336,6 +337,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           const scroller = view.scrollDOM;
           const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
           scroller.scrollTop = ratio * maxScroll;
+        },
+        selectAll() {
+          const view = viewRef.current;
+          if (!view) return;
+          view.focus();
+          cmSelectAll(view);
         },
         focus() {
           viewRef.current?.focus();

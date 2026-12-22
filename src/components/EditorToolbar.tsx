@@ -1,7 +1,9 @@
 import {
   Bold,
+  Check,
   CheckSquare,
   Code,
+  Copy,
   FileCode2,
   GitFork,
   Heading1,
@@ -40,7 +42,9 @@ export type ToolbarAction =
   | 'pagebreak';
 
 interface EditorToolbarProps {
+  copied?: boolean;
   onAction: (action: ToolbarAction) => void;
+  onCopySource?: () => void;
 }
 
 interface ToolbarItem {
@@ -80,7 +84,7 @@ const GROUPS: ToolbarItem[][] = [
   ],
 ];
 
-export function EditorToolbar({ onAction }: EditorToolbarProps) {
+export function EditorToolbar({ copied = false, onAction, onCopySource }: EditorToolbarProps) {
   return (
     <div
       className="no-print flex flex-wrap items-center gap-0.5 border-b px-2 py-1 select-none"
@@ -115,6 +119,24 @@ export function EditorToolbar({ onAction }: EditorToolbarProps) {
           ))}
         </div>
       ))}
+
+      {onCopySource && (
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onCopySource}
+          title="마크다운 원문 전체 복사"
+          className="ml-auto flex h-7 cursor-pointer items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors hover:opacity-85"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: copied ? 'var(--accent)' : 'var(--border-subtle)',
+            color: copied ? 'var(--accent)' : 'var(--text-secondary)',
+          }}
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? '복사됨' : '복사'}</span>
+        </button>
+      )}
     </div>
   );
 }

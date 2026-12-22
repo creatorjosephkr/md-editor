@@ -45,7 +45,8 @@ export type MenuAction =
   | 'view-print-preview'
   | 'toggle-sidebar'
   | 'toggle-settings'
-  | 'toggle-ui-theme';
+  | 'toggle-ui-theme'
+  | 'select-all';
 
 export interface ElectronAPI {
   platform: NodeJS.Platform;
@@ -55,6 +56,7 @@ export interface ElectronAPI {
   readFile: (filePath: string) => Promise<{ ok: boolean; filePath: string; name: string; content?: string; error?: string }>;
   writeFile: (filePath: string, content: string) => Promise<SaveFileResult>;
   saveFileAsDialog: (defaultName: string, content: string) => Promise<SaveFileResult>;
+  saveHtmlAsDialog: (defaultName: string, htmlContent: string) => Promise<SaveFileResult>;
   createFileInFolder: (folderPath: string, fileName: string) => Promise<SaveFileResult>;
   pickImageDialog: (baseDir: string | null) => Promise<string | null>;
   showItemInFolder: (filePath: string) => Promise<void>;
