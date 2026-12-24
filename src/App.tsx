@@ -462,8 +462,11 @@ export function App() {
         onToggleSettings={() => store.setSettingsOpen((prev) => !prev)}
         onChangeViewMode={store.setViewMode}
         onToggleUiTheme={store.toggleUiTheme}
+        onSaveMarkdown={() => void store.saveActiveTab()}
         onPrint={() => void handlePrint()}
         onExportPdf={() => void handleExportPdf()}
+        onExportHtml={() => void handleExportHtml()}
+        onExportHwpx={() => void handleExportHwpx()}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -566,8 +569,6 @@ export function App() {
                     onToggleTask={store.toggleTaskAtLine}
                     onScrollRatio={showEditor ? handlePreviewScrollRatio : undefined}
                     onCopyPreview={() => void handleCopyPreview()}
-                    onExportHtml={() => void handleExportHtml()}
-                    onExportHwpx={() => void handleExportHwpx()}
                     onFocusPane={() => {
                       lastFocusedPaneRef.current = 'preview';
                     }}

@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
-import { Check, Copy, FileCode2, FileText } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import { buildDocumentHtmlFragment } from '../lib/documentHtml';
 import type { RenderedMarkdownResult } from '../lib/markdown';
 import { hydrateMermaidBlocks } from '../lib/mermaidRenderer';
@@ -24,8 +24,6 @@ interface MarkdownPreviewProps {
   onToggleTask: (line: number) => void;
   onScrollRatio?: (ratio: number) => void;
   onCopyPreview?: () => void;
-  onExportHtml?: () => void;
-  onExportHwpx?: () => void;
   onFocusPane?: () => void;
 }
 
@@ -41,8 +39,6 @@ export const MarkdownPreview = forwardRef<MarkdownPreviewHandle, MarkdownPreview
       onToggleTask,
       onScrollRatio,
       onCopyPreview,
-      onExportHtml,
-      onExportHwpx,
       onFocusPane,
     },
     ref,
@@ -221,42 +217,6 @@ export const MarkdownPreview = forwardRef<MarkdownPreviewHandle, MarkdownPreview
               >
                 {copied ? <Check size={12} /> : <Copy size={12} />}
                 <span>{copied ? '복사됨' : '복사'}</span>
-              </button>
-            )}
-
-            {onExportHtml && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={onExportHtml}
-                title="UTF-8 HTML 파일로 내보내기"
-                className="flex h-7 cursor-pointer items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors hover:opacity-85"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                <FileCode2 size={12} />
-                <span>HTML 내보내기</span>
-              </button>
-            )}
-
-            {onExportHwpx && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={onExportHwpx}
-                title="한글 HWPX 파일로 내보내기"
-                className="flex h-7 cursor-pointer items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors hover:opacity-85"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                <FileText size={12} />
-                <span>HWPX 내보내기</span>
               </button>
             )}
           </div>

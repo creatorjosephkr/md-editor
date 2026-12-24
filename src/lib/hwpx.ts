@@ -1764,7 +1764,7 @@ export function buildHwpxArchive({
 
   const versionXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
-    `<hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" tagetApplication="WORDPROCESSOR" major="5" minor="1" micro="0" buildNumber="0" os="1" xmlVersion="1.4" application="Meok" appVersion="1.4.0"/>`;
+    `<hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" tagetApplication="WORDPROCESSOR" major="5" minor="1" micro="0" buildNumber="0" os="1" xmlVersion="1.4" application="Meok" appVersion="1.4.1"/>`;
 
   const containerXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +

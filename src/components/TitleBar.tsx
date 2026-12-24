@@ -1,6 +1,7 @@
 import {
   Columns2,
   Eye,
+  FileCode2,
   FileDown,
   FileText,
   Moon,
@@ -8,6 +9,7 @@ import {
   Pencil,
   Plus,
   Printer,
+  Save,
   ScrollText,
   SlidersHorizontal,
   Sun,
@@ -32,8 +34,11 @@ interface TitleBarProps {
   onToggleSettings: () => void;
   onChangeViewMode: (mode: ViewMode) => void;
   onToggleUiTheme: () => void;
+  onSaveMarkdown: () => void;
   onPrint: () => void;
   onExportPdf: () => void;
+  onExportHtml: () => void;
+  onExportHwpx: () => void;
 }
 
 const VIEW_MODES: Array<{ mode: ViewMode; label: string; icon: typeof Pencil; shortcut: string }> = [
@@ -59,8 +64,11 @@ export function TitleBar({
   onToggleSettings,
   onChangeViewMode,
   onToggleUiTheme,
+  onSaveMarkdown,
   onPrint,
   onExportPdf,
+  onExportHtml,
+  onExportHwpx,
 }: TitleBarProps) {
   const isMac = platform === 'darwin';
 
@@ -209,6 +217,22 @@ export function TitleBar({
 
           <button
             type="button"
+            onClick={onSaveMarkdown}
+            disabled={isExporting}
+            title="마크다운 저장 (⌘S)"
+            className="flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <Save size={13} />
+            <span>마크다운 저장</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onPrint}
             disabled={isExporting}
             title="인쇄 (⌘P)"
@@ -236,6 +260,38 @@ export function TitleBar({
           >
             <FileDown size={13} />
             <span>PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onExportHtml}
+            disabled={isExporting}
+            title="UTF-8 HTML 파일로 내보내기"
+            className="flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <FileCode2 size={13} />
+            <span>HTML 내보내기</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onExportHwpx}
+            disabled={isExporting}
+            title="한글 HWPX 파일로 내보내기"
+            className="flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <FileText size={13} />
+            <span>HWPX 내보내기</span>
           </button>
 
           <button

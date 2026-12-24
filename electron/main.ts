@@ -89,9 +89,9 @@ async function createMainWindow(): Promise<BrowserWindow> {
   const iconPath = resolveAppIconPath();
 
   const win = new BrowserWindow({
-    width: 1380,
-    height: 880,
-    minWidth: 920,
+    width: 1620,
+    height: 900,
+    minWidth: 1040,
     minHeight: 600,
     show: !isSmokeTest,
     title: APP_TITLE,
