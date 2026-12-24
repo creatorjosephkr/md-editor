@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { buildHwpxArchive } from '../hwpx';
+import {
+  buildHwpxArchive,
+  extractMarkdownImageSources,
+  inspectImageBinary,
+} from '../hwpx';
+
+// Minimal valid 1x1 PNG binary
+const TINY_PNG = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+  0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
+]);
 
 function parseZipEntries(zip: Uint8Array): Map<string, { method: number; content: string }> {
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
@@ -94,5 +111,53 @@ describe('buildHwpxArchive', () => {
 
     expect(sectionXml).toContain('<hp:secPr');
     expect(sectionXml).toContain('<hp:p ');
+  });
+
+  it('extracts markdown and HTML image sources and embeds them into BinData and section0.xml', () => {
+    const md = [
+      '# 이미지 테스트',
+      '',
+      '![샘플](./sample.png)',
+      '',
+      '<img src="./sample.png" alt="중복" />',
+      '',
+      '![누락](./missing.png)',
+    ].join('\n');
+
+    expect(extractMarkdownImageSources(md)).toEqual(['./sample.png', './missing.png']);
+
+    const inspected = inspectImageBinary(TINY_PNG);
+    expect(inspected).toEqual({
+      ext: 'png',
+      mimeType: 'image/png',
+      widthPx: 1,
+      heightPx: 1,
+    });
+
+    const bytes = buildHwpxArchive({
+      markdown: md,
+      title: '이미지 테스트',
+      images: {
+        './sample.png': {
+          data: TINY_PNG,
+          ext: 'png',
+          mimeType: 'image/png',
+          widthPx: 800,
+          heightPx: 400,
+        },
+      },
+    });
+
+    const entries = parseZipEntries(bytes);
+    expect(entries.has('BinData/image1.png')).toBe(true);
+    expect(entries.has('BinData/image2.png')).toBe(false); // deduplicated
+
+    const contentHpf = entries.get('Contents/content.hpf')?.content ?? '';
+    expect(contentHpf).toContain('id="image1" href="BinData/image1.png" media-type="image/png" isEmbeded="1"');
+
+    const sectionXml = entries.get('Contents/section0.xml')?.content ?? '';
+    expect(sectionXml).toContain('<hp:pic ');
+    expect(sectionXml).toContain('binaryItemIDRef="image1"');
+    expect(sectionXml).toContain('[이미지: 누락 (./missing.png)]');
   });
 });

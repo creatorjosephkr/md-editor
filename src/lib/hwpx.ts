@@ -3,10 +3,19 @@ import type { FrontmatterData } from '../types/document';
 import type { PrintSettings } from '../types/print';
 import { parseFrontmatter } from './frontmatter';
 
+export interface HwpxEmbeddedImage {
+  data: Uint8Array;
+  ext: 'png' | 'jpg' | 'gif' | 'bmp';
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/bmp';
+  widthPx: number;
+  heightPx: number;
+}
+
 export interface BuildHwpxOptions {
   markdown: string;
   title?: string;
   printSettings?: PrintSettings;
+  images?: Record<string, HwpxEmbeddedImage>;
 }
 
 interface ZipEntry {
@@ -22,9 +31,35 @@ interface InlineStyleState {
   linkHref: string | null;
 }
 
+interface EmbeddedImageRun {
+  imageId: string;
+  widthPx: number;
+  heightPx: number;
+  alt: string;
+}
+
 interface StyledRun {
   text: string;
   charPrId: number;
+  image?: EmbeddedImageRun;
+}
+
+interface RegisteredBinImage {
+  id: string;
+  ext: HwpxEmbeddedImage['ext'];
+  mimeType: HwpxEmbeddedImage['mimeType'];
+  data: Uint8Array;
+  widthPx: number;
+  heightPx: number;
+}
+
+interface ImageContext {
+  sourceMap: Record<string, HwpxEmbeddedImage>;
+  bySource: Map<string, RegisteredBinImage>;
+  list: RegisteredBinImage[];
+  nextPicId: number;
+  maxWidthHwp: number;
+  maxHeightHwp: number;
 }
 
 interface TableCellData {
@@ -38,10 +73,169 @@ interface TableData {
 }
 
 // HWPUNIT conversion: 1 inch = 7200 HWPUNIT, 1 mm = 7200 / 25.4 ≈ 283.4646 HWPUNIT
+// At 96 DPI: 1 px = 7200 / 96 = 75 HWPUNIT
 const MM_TO_HWPUNIT = 7200 / 25.4;
+const PX_TO_HWPUNIT = 75;
 
 function mmToHwpUnit(mm: number): number {
   return Math.round(mm * MM_TO_HWPUNIT);
+}
+
+const IMG_TAG_REGEX = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>/gi;
+
+function extractImgTagsFromHtml(html: string): Array<{ src: string; alt: string }> {
+  const results: Array<{ src: string; alt: string }> = [];
+  IMG_TAG_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IMG_TAG_REGEX.exec(html)) !== null) {
+    const src = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (!src) continue;
+    const altMatch = match[0].match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const alt = (altMatch?.[1] ?? altMatch?.[2] ?? '').trim() || '이미지';
+    results.push({ src, alt });
+  }
+  return results;
+}
+
+export function extractMarkdownImageSources(markdown: string): string[] {
+  const { body } = parseFrontmatter(markdown);
+  const md = new MarkdownIt({ html: true, linkify: true, typographer: true, breaks: false });
+  const tokens = md.parse(body, {});
+  const seen = new Set<string>();
+  const sources: string[] = [];
+
+  const add = (src: string | null | undefined) => {
+    const trimmed = src?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    sources.push(trimmed);
+  };
+
+  const walk = (list: Token[] | null | undefined) => {
+    if (!list) return;
+    for (const token of list) {
+      if (token.type === 'image') {
+        const src = token.attrGet('src');
+        if (src != null) add(String(src));
+      } else if (token.type === 'html_inline' || token.type === 'html_block') {
+        for (const img of extractImgTagsFromHtml(token.content)) {
+          add(img.src);
+        }
+      }
+      if (token.children) {
+        walk(token.children);
+      }
+    }
+  };
+
+  walk(tokens);
+  return sources;
+}
+
+export function inspectImageBinary(
+  bytes: Uint8Array,
+): {
+  ext: HwpxEmbeddedImage['ext'];
+  mimeType: HwpxEmbeddedImage['mimeType'];
+  widthPx: number;
+  heightPx: number;
+} | null {
+  if (bytes.length < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16..23
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const widthPx = view.getUint32(16, false);
+    const heightPx = view.getUint32(20, false);
+    if (widthPx > 0 && heightPx > 0) {
+      return { ext: 'png', mimeType: 'image/png', widthPx, heightPx };
+    }
+  }
+
+  // GIF: "GIF87a" or "GIF89a"
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    const widthPx = view.getUint16(6, true);
+    const heightPx = view.getUint16(8, true);
+    if (widthPx > 0 && heightPx > 0) {
+      return { ext: 'gif', mimeType: 'image/gif', widthPx, heightPx };
+    }
+  }
+
+  // BMP: "BM"
+  if (bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const widthPx = Math.abs(view.getInt32(18, true));
+    const heightPx = Math.abs(view.getInt32(22, true));
+    if (widthPx > 0 && heightPx > 0) {
+      return { ext: 'bmp', mimeType: 'image/bmp', widthPx, heightPx };
+    }
+  }
+
+  // JPEG: FF D8
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < bytes.length && bytes[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset++];
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker >= 0xd0 && marker <= 0xd8) continue; // Standalone markers
+      if (offset + 2 > bytes.length) break;
+      const segLen = view.getUint16(offset, false);
+      if (segLen < 2 || offset + segLen > bytes.length) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 < bytes.length) {
+        const heightPx = view.getUint16(offset + 3, false);
+        const widthPx = view.getUint16(offset + 5, false);
+        if (widthPx > 0 && heightPx > 0) {
+          return { ext: 'jpg', mimeType: 'image/jpeg', widthPx, heightPx };
+        }
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
+}
+
+function registerEmbeddedImage(src: string, imageCtx?: ImageContext): RegisteredBinImage | null {
+  if (!imageCtx) return null;
+  const key = src.trim();
+  if (!key) return null;
+
+  const existing = imageCtx.bySource.get(key);
+  if (existing) return existing;
+
+  const found = imageCtx.sourceMap[key];
+  if (!found || found.data.length === 0) return null;
+
+  const id = `image${imageCtx.list.length + 1}`;
+  const entry: RegisteredBinImage = {
+    id,
+    ext: found.ext,
+    mimeType: found.mimeType,
+    data: found.data,
+    widthPx: Math.max(1, Math.round(found.widthPx)),
+    heightPx: Math.max(1, Math.round(found.heightPx)),
+  };
+  imageCtx.bySource.set(key, entry);
+  imageCtx.list.push(entry);
+  return entry;
 }
 
 function escapeXml(value: string): string {
@@ -227,7 +421,11 @@ function resolveInlineCharPr(style: InlineStyleState, baseCharPr: number): numbe
   return CHAR_PR.NORMAL;
 }
 
-function inlineTokensToRuns(children: Token[] | null | undefined, baseCharPr: number = CHAR_PR.NORMAL): StyledRun[] {
+function inlineTokensToRuns(
+  children: Token[] | null | undefined,
+  baseCharPr: number = CHAR_PR.NORMAL,
+  imageCtx?: ImageContext,
+): StyledRun[] {
   if (!children || children.length === 0) return [];
 
   const runs: StyledRun[] = [];
@@ -242,10 +440,28 @@ function inlineTokensToRuns(children: Token[] | null | undefined, baseCharPr: nu
   const pushText = (text: string, charPrId: number) => {
     if (!text) return;
     const prev = runs[runs.length - 1];
-    if (prev && prev.charPrId === charPrId) {
+    if (prev && !prev.image && prev.charPrId === charPrId) {
       prev.text += text;
     } else {
       runs.push({ text, charPrId });
+    }
+  };
+
+  const pushImageOrFallback = (src: string, alt: string) => {
+    const registered = registerEmbeddedImage(src, imageCtx);
+    if (registered) {
+      runs.push({
+        text: '',
+        charPrId: CHAR_PR.NORMAL,
+        image: {
+          imageId: registered.id,
+          widthPx: registered.widthPx,
+          heightPx: registered.heightPx,
+          alt,
+        },
+      });
+    } else {
+      pushText(src ? `[이미지: ${alt} (${src})]` : `[이미지: ${alt}]`, CHAR_PR.MUTED);
     }
   };
 
@@ -293,14 +509,18 @@ function inlineTokensToRuns(children: Token[] | null | undefined, baseCharPr: nu
         style.linkHref = null;
         break;
       case 'image': {
-        const alt = child.content || child.attrGet('alt') || '이미지';
-        const src = child.attrGet('src') || '';
-        pushText(src ? `[이미지: ${alt} (${src})]` : `[이미지: ${alt}]`, CHAR_PR.MUTED);
+        const alt = child.content || String(child.attrGet('alt') ?? '') || '이미지';
+        const src = String(child.attrGet('src') ?? '');
+        pushImageOrFallback(src, alt);
         break;
       }
       case 'html_inline': {
         if (/^<br\s*\/?>$/i.test(child.content.trim())) {
           pushText('\n', resolveInlineCharPr(style, baseCharPr));
+        } else {
+          for (const img of extractImgTagsFromHtml(child.content)) {
+            pushImageOrFallback(img.src, img.alt);
+          }
         }
         break;
       }
@@ -315,7 +535,63 @@ function inlineTokensToRuns(children: Token[] | null | undefined, baseCharPr: nu
   return runs;
 }
 
-function buildRunXml(run: StyledRun): string {
+function buildPictureXml(image: EmbeddedImageRun, imageCtx: ImageContext, maxWidthOverride?: number): string {
+  const orgW = Math.max(75, Math.round(image.widthPx * PX_TO_HWPUNIT));
+  const orgH = Math.max(75, Math.round(image.heightPx * PX_TO_HWPUNIT));
+
+  const maxW = Math.max(2000, maxWidthOverride ?? imageCtx.maxWidthHwp);
+  const maxH = Math.max(2000, imageCtx.maxHeightHwp);
+
+  let scale = 1;
+  if (orgW > maxW) {
+    scale = Math.min(scale, maxW / orgW);
+  }
+  if (orgH > maxH) {
+    scale = Math.min(scale, maxH / orgH);
+  }
+
+  const curW = Math.max(75, Math.round(orgW * scale));
+  const curH = Math.max(75, Math.round(orgH * scale));
+  const scaleX = Number((curW / orgW).toFixed(6));
+  const scaleY = Number((curH / orgH).toFixed(6));
+  const picId = imageCtx.nextPicId++;
+  const instId = picId + 100000;
+
+  return (
+    `<hp:pic id="${picId}" zOrder="0" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="${instId}" reverse="0">` +
+    `<hp:offset x="0" y="0"/>` +
+    `<hp:orgSz width="${orgW}" height="${orgH}"/>` +
+    `<hp:curSz width="${curW}" height="${curH}"/>` +
+    `<hp:flip horizontal="0" vertical="0"/>` +
+    `<hp:rotationInfo angle="0" centerX="${Math.round(curW / 2)}" centerY="${Math.round(curH / 2)}" rotateimage="1"/>` +
+    `<hp:renderingInfo>` +
+    `<hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>` +
+    `<hc:scaMatrix e1="${scaleX}" e2="0" e3="0" e4="0" e5="${scaleY}" e6="0"/>` +
+    `<hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>` +
+    `</hp:renderingInfo>` +
+    `<hc:img binaryItemIDRef="${image.imageId}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/>` +
+    `<hp:imgRect>` +
+    `<hc:pt0 x="0" y="0"/>` +
+    `<hc:pt1 x="${orgW}" y="0"/>` +
+    `<hc:pt2 x="${orgW}" y="${orgH}"/>` +
+    `<hc:pt3 x="0" y="${orgH}"/>` +
+    `</hp:imgRect>` +
+    `<hp:imgClip left="0" right="${orgW}" top="0" bottom="${orgH}"/>` +
+    `<hp:inMargin left="0" right="0" top="0" bottom="0"/>` +
+    `<hp:imgDim dimwidth="${orgW}" dimheight="${orgH}"/>` +
+    `<hp:effects/>` +
+    `<hp:sz width="${curW}" widthRelTo="ABSOLUTE" height="${curH}" heightRelTo="ABSOLUTE" protect="0"/>` +
+    `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
+    `<hp:outMargin left="0" right="0" top="140" bottom="280"/>` +
+    `</hp:pic>`
+  );
+}
+
+function buildRunXml(run: StyledRun, imageCtx?: ImageContext, maxImageWidth?: number): string {
+  if (run.image && imageCtx) {
+    const picXml = buildPictureXml(run.image, imageCtx, maxImageWidth);
+    return `<hp:run charPrIDRef="${run.charPrId}">${picXml}<hp:t/></hp:run>`;
+  }
   const lines = run.text.split('\n');
   if (lines.length === 1) {
     return `<hp:run charPrIDRef="${run.charPrId}"><hp:t>${escapeXml(run.text)}</hp:t></hp:run>`;
@@ -328,13 +604,13 @@ function buildParagraphXml(
   paraId: number,
   paraPrId: number,
   runs: StyledRun[],
-  options: { pageBreak?: boolean; secPrXml?: string } = {},
+  options: { pageBreak?: boolean; secPrXml?: string; imageCtx?: ImageContext; maxImageWidth?: number } = {},
 ): string {
   const pageBreakAttr = options.pageBreak ? '1' : '0';
   const secRun = options.secPrXml ?? '';
   const bodyRuns =
     runs.length > 0
-      ? runs.map(buildRunXml).join('')
+      ? runs.map((run) => buildRunXml(run, options.imageCtx, options.maxImageWidth)).join('')
       : `<hp:run charPrIDRef="${CHAR_PR.NORMAL}"><hp:t/></hp:run>`;
 
   return `<hp:p id="${paraId}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="${pageBreakAttr}" columnBreak="0" merged="0">${secRun}${bodyRuns}</hp:p>`;
@@ -345,6 +621,7 @@ function buildTableXml(
   paraIdStart: number,
   table: TableData,
   contentWidth: number,
+  imageCtx?: ImageContext,
 ): { xml: string; nextParaId: number } {
   const rowCnt = table.rows.length;
   const colCnt = Math.max(1, ...table.rows.map((r) => r.length));
@@ -371,7 +648,10 @@ function buildTableXml(
         const runs = cell.isHeader
           ? cell.runs.map((r) => ({ ...r, charPrId: CHAR_PR.TABLE_HEADER }))
           : cell.runs;
-        const paraXml = buildParagraphXml(nextParaId++, paraPrId, runs);
+        const paraXml = buildParagraphXml(nextParaId++, paraPrId, runs, {
+          imageCtx,
+          maxImageWidth: Math.max(1500, colWidth - 1100),
+        });
 
         return (
           `<hp:tc name="" header="${cell.isHeader ? 1 : 0}" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="${borderFillId}">` +
@@ -753,7 +1033,13 @@ function convertMarkdownToSection(
   markdown: string,
   dims: ReturnType<typeof getPageDimensions>,
   hrAsPageBreak: boolean,
-): { sectionXml: string; plainText: string; frontmatter: FrontmatterData } {
+  images?: Record<string, HwpxEmbeddedImage>,
+): {
+  sectionXml: string;
+  plainText: string;
+  frontmatter: FrontmatterData;
+  binImages: RegisteredBinImage[];
+} {
   const { data: frontmatter, body } = parseFrontmatter(markdown);
   const md = new MarkdownIt({
     html: true,
@@ -765,6 +1051,14 @@ function convertMarkdownToSection(
   const tokens = md.parse(body, {});
   const blocks: string[] = [];
   const plainLines: string[] = [];
+  const imageCtx: ImageContext = {
+    sourceMap: images ?? {},
+    bySource: new Map(),
+    list: [],
+    nextPicId: 2000,
+    maxWidthHwp: dims.contentWidth,
+    maxHeightHwp: Math.max(10000, dims.height - dims.marginTop - dims.marginBottom - 4000),
+  };
 
   let nextParaId = 1;
   let nextTableId = 1000;
@@ -780,9 +1074,10 @@ function convertMarkdownToSection(
       buildParagraphXml(nextParaId++, paraPrId, runs, {
         pageBreak,
         secPrXml: useSecPr ? secPrXml : undefined,
+        imageCtx,
       }),
     );
-    const text = runs.map((r) => r.text).join('').trim();
+    const text = runs.map((r) => (r.image ? `[이미지: ${r.image.alt}]` : r.text)).join('').trim();
     if (text) {
       plainLines.push(text);
     }
@@ -816,7 +1111,8 @@ function convertMarkdownToSection(
         PARA_PR.H5,
         PARA_PR.H6,
       ][level - 1];
-      const runs = inlineToken?.type === 'inline' ? inlineTokensToRuns(inlineToken.children, headingCharPr) : [];
+      const runs =
+        inlineToken?.type === 'inline' ? inlineTokensToRuns(inlineToken.children, headingCharPr, imageCtx) : [];
       pushParagraph(headingParaPr, runs, pendingPageBreak);
       pendingPageBreak = false;
       i += 2; // skip inline + heading_close
@@ -858,7 +1154,7 @@ function convertMarkdownToSection(
     if (token.type === 'paragraph_open') {
       const inlineToken = tokens[i + 1];
       const baseCharPr = blockquoteDepth > 0 ? CHAR_PR.QUOTE : CHAR_PR.NORMAL;
-      let runs = inlineToken?.type === 'inline' ? inlineTokensToRuns(inlineToken.children, baseCharPr) : [];
+      let runs = inlineToken?.type === 'inline' ? inlineTokensToRuns(inlineToken.children, baseCharPr, imageCtx) : [];
 
       if (listStack.length > 0) {
         const depth = Math.min(2, listStack.length - 1);
@@ -867,7 +1163,7 @@ function convertMarkdownToSection(
 
         // Check for GFM task list prefix "[ ] " or "[x] "
         let prefix = top.type === 'ol' ? `${top.counter}. ` : depth === 0 ? '• ' : depth === 1 ? '◦ ' : '▪ ';
-        if (runs.length > 0) {
+        if (runs.length > 0 && !runs[0].image) {
           const taskMatch = runs[0].text.match(/^\[([ xX])\]\s+(.*)$/);
           if (taskMatch) {
             prefix = taskMatch[1].toLowerCase() === 'x' ? '☑ ' : '☐ ';
@@ -915,6 +1211,30 @@ function convertMarkdownToSection(
       const trimmed = token.content.trim();
       if (/^(?:<!--\s*page-?break\s*-->|\\pagebreak|<div\s+class=["']page-break["']\s*>\s*<\/div>)$/i.test(trimmed)) {
         pendingPageBreak = true;
+      } else {
+        const imgs = extractImgTagsFromHtml(token.content);
+        for (const img of imgs) {
+          const registered = registerEmbeddedImage(img.src, imageCtx);
+          if (registered) {
+            pushParagraph(
+              PARA_PR.NORMAL,
+              [
+                {
+                  text: '',
+                  charPrId: CHAR_PR.NORMAL,
+                  image: {
+                    imageId: registered.id,
+                    widthPx: registered.widthPx,
+                    heightPx: registered.heightPx,
+                    alt: img.alt,
+                  },
+                },
+              ],
+              pendingPageBreak,
+            );
+            pendingPageBreak = false;
+          }
+        }
       }
       continue;
     }
@@ -937,7 +1257,8 @@ function convertMarkdownToSection(
         else if (t.type === 'th_open' || t.type === 'td_open') {
           const align = parseAlignFromToken(t);
           const cellInline = tokens[j + 1];
-          const runs = cellInline?.type === 'inline' ? inlineTokensToRuns(cellInline.children, CHAR_PR.NORMAL) : [];
+          const runs =
+            cellInline?.type === 'inline' ? inlineTokensToRuns(cellInline.children, CHAR_PR.NORMAL, imageCtx) : [];
           currentRow.push({ runs, isHeader: inHeader || t.type === 'th_open', align });
           if (cellInline?.type === 'inline') {
             j += 1;
@@ -945,7 +1266,7 @@ function convertMarkdownToSection(
         }
       }
       if (rows.length > 0) {
-        const tableResult = buildTableXml(nextTableId++, nextParaId, { rows }, dims.contentWidth);
+        const tableResult = buildTableXml(nextTableId++, nextParaId, { rows }, dims.contentWidth, imageCtx);
         blocks.push(tableResult.xml);
         nextParaId = tableResult.nextParaId;
         for (const r of rows) {
@@ -971,10 +1292,16 @@ function convertMarkdownToSection(
     sectionXml,
     plainText: plainLines.join('\n'),
     frontmatter,
+    binImages: imageCtx.list,
   };
 }
 
-export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOptions): Uint8Array<ArrayBuffer> {
+export function buildHwpxArchive({
+  markdown,
+  title,
+  printSettings,
+  images,
+}: BuildHwpxOptions): Uint8Array<ArrayBuffer> {
   const dims = getPageDimensions(printSettings);
   const baseFontPt = printSettings ? Math.max(8, Math.min(20, Math.round(printSettings.fontSize * 0.72))) : 10;
   const lineHeightPercent = printSettings
@@ -982,7 +1309,12 @@ export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOp
     : 160;
   const hrAsPageBreak = printSettings?.hrAsPageBreak ?? false;
 
-  const { sectionXml, plainText, frontmatter } = convertMarkdownToSection(markdown, dims, hrAsPageBreak);
+  const { sectionXml, plainText, frontmatter, binImages } = convertMarkdownToSection(
+    markdown,
+    dims,
+    hrAsPageBreak,
+    images,
+  );
   const docTitle = title?.trim() || frontmatter.title?.trim() || '문서';
   const author = frontmatter.author?.trim() || '먹(Meok)';
   const description = frontmatter.description?.trim() || '';
@@ -1017,6 +1349,13 @@ export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOp
     `<rdf:Description rdf:about=""><rdf:type rdf:resource="http://www.hancom.co.kr/hwpml/2016/meta/pkg#Document"/></rdf:Description>` +
     `</rdf:RDF>`;
 
+  const binManifestItems = binImages
+    .map(
+      (img) =>
+        `<opf:item id="${img.id}" href="BinData/${img.id}.${img.ext}" media-type="${img.mimeType}" isEmbeded="1"/>`,
+    )
+    .join('');
+
   const contentHpf =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
     `<opf:package xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hp10="http://www.hancom.co.kr/hwpml/2016/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hhs="http://www.hancom.co.kr/hwpml/2011/history" xmlns:hm="http://www.hancom.co.kr/hwpml/2011/master-page" xmlns:hpf="http://www.hancom.co.kr/schema/2011/hpf" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf/" version="" unique-identifier="" id="">` +
@@ -1032,6 +1371,7 @@ export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOp
     `<opf:item id="header" href="Contents/header.xml" media-type="application/xml"/>` +
     `<opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/>` +
     `<opf:item id="settings" href="settings.xml" media-type="application/xml"/>` +
+    binManifestItems +
     `</opf:manifest>` +
     `<opf:spine>` +
     `<opf:itemref idref="header" linear="yes"/>` +
@@ -1045,6 +1385,11 @@ export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOp
     `<ha:CaretPosition listIDRef="0" paraIDRef="0" pos="0"/>` +
     `</ha:HWPApplicationSetting>`;
 
+  const binEntries: ZipEntry[] = binImages.map((img) => ({
+    name: `BinData/${img.id}.${img.ext}`,
+    data: img.data,
+  }));
+
   return buildZipArchive([
     { name: 'mimetype', data: encodeUtf8('application/hwp+zip') },
     { name: 'version.xml', data: encodeUtf8(versionXml) },
@@ -1056,5 +1401,6 @@ export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOp
     { name: 'Contents/content.hpf', data: encodeUtf8(contentHpf) },
     { name: 'settings.xml', data: encodeUtf8(settingsXml) },
     { name: 'Preview/PrvText.txt', data: encodeUtf8(plainText.slice(0, 4096)) },
+    ...binEntries,
   ]);
 }

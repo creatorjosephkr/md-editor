@@ -1,6 +1,7 @@
-import { app, dialog, ipcMain, shell } from 'electron';
+import { app, dialog, ipcMain, net, shell } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { FileTreeNode } from '../src/types/document';
 import type { AppPersistedState } from '../src/types/electron';
 import { DEFAULT_PRINT_SETTINGS } from '../src/types/print';
@@ -8,6 +9,8 @@ import { checkForAppUpdate } from './updateService';
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdx', '.txt']);
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'bmp'];
+const IMAGE_EXTENSION_SET = new Set(IMAGE_EXTENSIONS.map((ext) => `.${ext}`));
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'dist-electron', 'release']);
 const MAX_RECENT_FILES = 15;
 const MAX_TREE_DEPTH = 6;
@@ -351,6 +354,76 @@ export function registerIpcHandlers(): void {
 
     return selected;
   });
+
+  ipcMain.handle(
+    'file:read-image-asset',
+    async (_event, src: string, baseFilePath: string | null) => {
+      const trimmed = src.trim();
+      if (!trimmed) return null;
+
+      try {
+        // Remote HTTP(S) image via Electron net.fetch (no CORS issue)
+        if (/^https?:\/\//i.test(trimmed)) {
+          const response = await net.fetch(trimmed);
+          if (!response.ok) return null;
+          const arrayBuf = await response.arrayBuffer();
+          if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_IMAGE_BYTES) return null;
+          return {
+            bytes: new Uint8Array(arrayBuf),
+            contentType: response.headers.get('content-type') ?? '',
+          };
+        }
+
+        // Local file path or file:// URL
+        let targetPath = trimmed.split(/[?#]/)[0];
+        if (/^file:\/\//i.test(targetPath)) {
+          targetPath = fileURLToPath(targetPath);
+        } else {
+          try {
+            targetPath = decodeURIComponent(targetPath);
+          } catch {
+            // keep raw path if malformed URI encoding
+          }
+          if (!path.isAbsolute(targetPath)) {
+            if (!baseFilePath) return null;
+            targetPath = path.resolve(path.dirname(baseFilePath), targetPath);
+          } else {
+            targetPath = path.resolve(targetPath);
+          }
+        }
+
+        const ext = path.extname(targetPath).toLowerCase();
+        if (!IMAGE_EXTENSION_SET.has(ext)) return null;
+
+        const stat = await fs.stat(targetPath);
+        if (!stat.isFile() || stat.size === 0 || stat.size > MAX_IMAGE_BYTES) return null;
+
+        const buf = await fs.readFile(targetPath);
+        const contentType =
+          ext === '.png'
+            ? 'image/png'
+            : ext === '.jpg' || ext === '.jpeg'
+              ? 'image/jpeg'
+              : ext === '.gif'
+                ? 'image/gif'
+                : ext === '.bmp'
+                  ? 'image/bmp'
+                  : ext === '.webp'
+                    ? 'image/webp'
+                    : ext === '.svg'
+                      ? 'image/svg+xml'
+                      : ext === '.avif'
+                        ? 'image/avif'
+                        : '';
+        return {
+          bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+          contentType,
+        };
+      } catch {
+        return null;
+      }
+    },
+  );
 
   ipcMain.handle('shell:show-in-folder', async (_event, filePath: string) => {
     if (filePath) {

@@ -69,6 +69,10 @@ export interface ElectronAPI {
   saveHwpxAsDialog: (defaultName: string, hwpxBytes: Uint8Array) => Promise<SaveFileResult>;
   createFileInFolder: (folderPath: string, fileName: string) => Promise<SaveFileResult>;
   pickImageDialog: (baseDir: string | null) => Promise<string | null>;
+  readImageAsset: (
+    src: string,
+    baseFilePath: string | null,
+  ) => Promise<{ bytes: Uint8Array; contentType: string } | null>;
   showItemInFolder: (filePath: string) => Promise<void>;
   openExternal: (url: string) => Promise<void>;
   getPathForFile: (file: File) => string;

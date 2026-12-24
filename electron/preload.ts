@@ -18,6 +18,8 @@ const api: ElectronAPI = {
   createFileInFolder: (folderPath: string, fileName: string) =>
     ipcRenderer.invoke('folder:create-file', folderPath, fileName),
   pickImageDialog: (baseDir: string | null) => ipcRenderer.invoke('file:pick-image', baseDir),
+  readImageAsset: (src: string, baseFilePath: string | null) =>
+    ipcRenderer.invoke('file:read-image-asset', src, baseFilePath),
   showItemInFolder: (filePath: string) => ipcRenderer.invoke('shell:show-in-folder', filePath),
   openExternal: (url: string) => ipcRenderer.invoke('shell:open-external', url),
   getPathForFile: (file: File) => {

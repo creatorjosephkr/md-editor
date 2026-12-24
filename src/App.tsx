@@ -15,6 +15,7 @@ import {
   resolveDocumentTitle,
 } from './lib/documentHtml';
 import { buildHwpxArchive } from './lib/hwpx';
+import { collectHwpxImages } from './lib/hwpxImages';
 import { renderMarkdown } from './lib/markdown';
 import { useAppStore } from './store/useAppStore';
 import type { TocItem } from './types/document';
@@ -196,10 +197,12 @@ export function App() {
 
   const handleExportHwpx = useCallback(async () => {
     try {
+      const images = await collectHwpxImages(activeTab.content, activeTab.filePath);
       const hwpxBytes = buildHwpxArchive({
         markdown: activeTab.content,
         title: docTitle,
         printSettings: store.printSettings,
+        images,
       });
 
       if (!window.electronAPI) {
@@ -226,7 +229,7 @@ export function App() {
         'error',
       );
     }
-  }, [activeTab.content, docTitle, store]);
+  }, [activeTab.content, activeTab.filePath, docTitle, store]);
 
   // Menu actions & OS open-file listener
   useEffect(() => {
