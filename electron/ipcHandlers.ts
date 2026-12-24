@@ -265,6 +265,33 @@ export function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('file:save-hwpx-dialog', async (_event, defaultName: string, hwpxBytes: Uint8Array) => {
+    const baseName = defaultName.trim().replace(/\.(md|markdown|mdx|txt|hwpx)$/i, '') || 'document';
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      title: 'HWPX로 내보내기',
+      defaultPath: `${baseName}.hwpx`,
+      filters: [{ name: '한글 문서 (HWPX)', extensions: ['hwpx'] }],
+    });
+
+    if (canceled || !filePath) {
+      return { ok: false, canceled: true };
+    }
+
+    try {
+      await fs.writeFile(filePath, Buffer.from(hwpxBytes));
+      return {
+        ok: true,
+        filePath,
+        name: path.basename(filePath),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'HWPX 파일 저장에 실패했습니다.',
+      };
+    }
+  });
+
   ipcMain.handle('folder:create-file', async (_event, folderPath: string, fileName: string) => {
     const cleanName = path.basename(fileName.trim());
     if (!cleanName) {

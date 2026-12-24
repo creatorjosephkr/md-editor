@@ -66,6 +66,7 @@ export interface ElectronAPI {
   writeFile: (filePath: string, content: string) => Promise<SaveFileResult>;
   saveFileAsDialog: (defaultName: string, content: string) => Promise<SaveFileResult>;
   saveHtmlAsDialog: (defaultName: string, htmlContent: string) => Promise<SaveFileResult>;
+  saveHwpxAsDialog: (defaultName: string, hwpxBytes: Uint8Array) => Promise<SaveFileResult>;
   createFileInFolder: (folderPath: string, fileName: string) => Promise<SaveFileResult>;
   pickImageDialog: (baseDir: string | null) => Promise<string | null>;
   showItemInFolder: (filePath: string) => Promise<void>;

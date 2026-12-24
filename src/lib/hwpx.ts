@@ -1,0 +1,1060 @@
+import MarkdownIt, { type Token } from 'markdown-it';
+import type { FrontmatterData } from '../types/document';
+import type { PrintSettings } from '../types/print';
+import { parseFrontmatter } from './frontmatter';
+
+export interface BuildHwpxOptions {
+  markdown: string;
+  title?: string;
+  printSettings?: PrintSettings;
+}
+
+interface ZipEntry {
+  name: string;
+  data: Uint8Array;
+}
+
+interface InlineStyleState {
+  bold: boolean;
+  italic: boolean;
+  strike: boolean;
+  code: boolean;
+  linkHref: string | null;
+}
+
+interface StyledRun {
+  text: string;
+  charPrId: number;
+}
+
+interface TableCellData {
+  runs: StyledRun[];
+  isHeader: boolean;
+  align: 'left' | 'center' | 'right';
+}
+
+interface TableData {
+  rows: TableCellData[][];
+}
+
+// HWPUNIT conversion: 1 inch = 7200 HWPUNIT, 1 mm = 7200 / 25.4 ≈ 283.4646 HWPUNIT
+const MM_TO_HWPUNIT = 7200 / 25.4;
+
+function mmToHwpUnit(mm: number): number {
+  return Math.round(mm * MM_TO_HWPUNIT);
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+// --- Minimal spec-compliant ZIP writer (STORE method 0, valid CRC-32) ---
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function encodeUtf8(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
+function buildZipArchive(entries: ZipEntry[]): Uint8Array<ArrayBuffer> {
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encodeUtf8(entry.name);
+    const data = entry.data;
+    const checksum = crc32(data);
+    const size = data.length;
+
+    // Local file header (30 bytes + filename)
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true); // Local file header signature
+    lv.setUint16(4, 20, true); // Version needed to extract (2.0)
+    lv.setUint16(6, 0x0800, true); // General purpose bit flag (UTF-8)
+    lv.setUint16(8, 0, true); // Compression method: 0 (STORE)
+    lv.setUint16(10, 0, true); // Mod time
+    lv.setUint16(12, 0x21, true); // Mod date
+    lv.setUint32(14, checksum, true); // CRC-32
+    lv.setUint32(18, size, true); // Compressed size
+    lv.setUint32(22, size, true); // Uncompressed size
+    lv.setUint16(26, nameBytes.length, true); // File name length
+    lv.setUint16(28, 0, true); // Extra field length
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, data);
+
+    // Central directory header (46 bytes + filename)
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true); // Central file header signature
+    cv.setUint16(4, 20, true); // Version made by
+    cv.setUint16(6, 20, true); // Version needed to extract
+    cv.setUint16(8, 0x0800, true); // UTF-8 flag
+    cv.setUint16(10, 0, true); // Compression method: 0 (STORE)
+    cv.setUint16(12, 0, true); // Mod time
+    cv.setUint16(14, 0x21, true); // Mod date
+    cv.setUint32(16, checksum, true); // CRC-32
+    cv.setUint32(20, size, true); // Compressed size
+    cv.setUint32(24, size, true); // Uncompressed size
+    cv.setUint16(28, nameBytes.length, true); // File name length
+    cv.setUint16(30, 0, true); // Extra field length
+    cv.setUint16(32, 0, true); // File comment length
+    cv.setUint16(34, 0, true); // Disk number start
+    cv.setUint16(36, 0, true); // Internal file attributes
+    cv.setUint32(38, 0, true); // External file attributes
+    cv.setUint32(42, offset, true); // Relative offset of local header
+    centralHeader.set(nameBytes, 46);
+
+    centralParts.push(centralHeader);
+    offset += localHeader.length + data.length;
+  }
+
+  const centralSize = centralParts.reduce((acc, part) => acc + part.length, 0);
+
+  // End of central directory record (22 bytes)
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true); // EOCD signature
+  ev.setUint16(4, 0, true); // Disk number
+  ev.setUint16(6, 0, true); // Disk with central directory
+  ev.setUint16(8, entries.length, true); // Entries on this disk
+  ev.setUint16(10, entries.length, true); // Total entries
+  ev.setUint32(12, centralSize, true); // Size of central directory
+  ev.setUint32(16, offset, true); // Offset of central directory
+  ev.setUint16(20, 0, true); // Comment length
+
+  const totalLength = offset + centralSize + eocd.length;
+  const output = new Uint8Array(totalLength);
+  let pos = 0;
+  for (const part of localParts) {
+    output.set(part, pos);
+    pos += part.length;
+  }
+  for (const part of centralParts) {
+    output.set(part, pos);
+    pos += part.length;
+  }
+  output.set(eocd, pos);
+
+  return output;
+}
+
+// --- Character & Paragraph property IDs in header.xml ---
+const CHAR_PR = {
+  NORMAL: 0,
+  BOLD: 1,
+  ITALIC: 2,
+  BOLD_ITALIC: 3,
+  STRIKE: 4,
+  CODE_INLINE: 5,
+  LINK: 6,
+  MUTED: 7,
+  H1: 8,
+  H2: 9,
+  H3: 10,
+  H4: 11,
+  H5: 12,
+  H6: 13,
+  CODE_BLOCK: 14,
+  QUOTE: 15,
+  TABLE_HEADER: 16,
+  DOC_TITLE: 17,
+} as const;
+
+const PARA_PR = {
+  NORMAL: 0,
+  H1: 1,
+  H2: 2,
+  H3: 3,
+  H4: 4,
+  H5: 5,
+  H6: 6,
+  LIST_0: 7,
+  LIST_1: 8,
+  LIST_2: 9,
+  QUOTE: 10,
+  CODE_BLOCK: 11,
+  TABLE_LEFT: 12,
+  TABLE_CENTER: 13,
+  TABLE_RIGHT: 14,
+  HR: 15,
+  DOC_META: 16,
+} as const;
+
+const BORDER_FILL = {
+  NONE: 1,
+  TABLE_CELL: 2,
+  TABLE_HEADER: 3,
+  CODE_BOX: 4,
+  QUOTE_BOX: 5,
+  HR_LINE: 6,
+} as const;
+
+function resolveInlineCharPr(style: InlineStyleState, baseCharPr: number): number {
+  if (style.code) return CHAR_PR.CODE_INLINE;
+  if (style.linkHref) return CHAR_PR.LINK;
+  if (style.strike) return CHAR_PR.STRIKE;
+  if (baseCharPr !== CHAR_PR.NORMAL) {
+    return baseCharPr;
+  }
+  if (style.bold && style.italic) return CHAR_PR.BOLD_ITALIC;
+  if (style.bold) return CHAR_PR.BOLD;
+  if (style.italic) return CHAR_PR.ITALIC;
+  return CHAR_PR.NORMAL;
+}
+
+function inlineTokensToRuns(children: Token[] | null | undefined, baseCharPr: number = CHAR_PR.NORMAL): StyledRun[] {
+  if (!children || children.length === 0) return [];
+
+  const runs: StyledRun[] = [];
+  const style: InlineStyleState = {
+    bold: false,
+    italic: false,
+    strike: false,
+    code: false,
+    linkHref: null,
+  };
+
+  const pushText = (text: string, charPrId: number) => {
+    if (!text) return;
+    const prev = runs[runs.length - 1];
+    if (prev && prev.charPrId === charPrId) {
+      prev.text += text;
+    } else {
+      runs.push({ text, charPrId });
+    }
+  };
+
+  for (const child of children) {
+    switch (child.type) {
+      case 'text':
+        pushText(child.content, resolveInlineCharPr(style, baseCharPr));
+        break;
+      case 'code_inline':
+        pushText(child.content, CHAR_PR.CODE_INLINE);
+        break;
+      case 'softbreak':
+        pushText(' ', resolveInlineCharPr(style, baseCharPr));
+        break;
+      case 'hardbreak':
+        pushText('\n', resolveInlineCharPr(style, baseCharPr));
+        break;
+      case 'strong_open':
+        style.bold = true;
+        break;
+      case 'strong_close':
+        style.bold = false;
+        break;
+      case 'em_open':
+        style.italic = true;
+        break;
+      case 'em_close':
+        style.italic = false;
+        break;
+      case 's_open':
+        style.strike = true;
+        break;
+      case 's_close':
+        style.strike = false;
+        break;
+      case 'link_open': {
+        const href = child.attrGet('href');
+        style.linkHref = href != null ? String(href) : null;
+        break;
+      }
+      case 'link_close':
+        if (style.linkHref && /^https?:\/\//i.test(style.linkHref)) {
+          pushText(` (${style.linkHref})`, CHAR_PR.MUTED);
+        }
+        style.linkHref = null;
+        break;
+      case 'image': {
+        const alt = child.content || child.attrGet('alt') || '이미지';
+        const src = child.attrGet('src') || '';
+        pushText(src ? `[이미지: ${alt} (${src})]` : `[이미지: ${alt}]`, CHAR_PR.MUTED);
+        break;
+      }
+      case 'html_inline': {
+        if (/^<br\s*\/?>$/i.test(child.content.trim())) {
+          pushText('\n', resolveInlineCharPr(style, baseCharPr));
+        }
+        break;
+      }
+      default:
+        if (child.content) {
+          pushText(child.content, resolveInlineCharPr(style, baseCharPr));
+        }
+        break;
+    }
+  }
+
+  return runs;
+}
+
+function buildRunXml(run: StyledRun): string {
+  const lines = run.text.split('\n');
+  if (lines.length === 1) {
+    return `<hp:run charPrIDRef="${run.charPrId}"><hp:t>${escapeXml(run.text)}</hp:t></hp:run>`;
+  }
+  const inner = lines.map((line) => escapeXml(line)).join('<hp:lineBreak/>');
+  return `<hp:run charPrIDRef="${run.charPrId}"><hp:t>${inner}</hp:t></hp:run>`;
+}
+
+function buildParagraphXml(
+  paraId: number,
+  paraPrId: number,
+  runs: StyledRun[],
+  options: { pageBreak?: boolean; secPrXml?: string } = {},
+): string {
+  const pageBreakAttr = options.pageBreak ? '1' : '0';
+  const secRun = options.secPrXml ?? '';
+  const bodyRuns =
+    runs.length > 0
+      ? runs.map(buildRunXml).join('')
+      : `<hp:run charPrIDRef="${CHAR_PR.NORMAL}"><hp:t/></hp:run>`;
+
+  return `<hp:p id="${paraId}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="${pageBreakAttr}" columnBreak="0" merged="0">${secRun}${bodyRuns}</hp:p>`;
+}
+
+function buildTableXml(
+  tableId: number,
+  paraIdStart: number,
+  table: TableData,
+  contentWidth: number,
+): { xml: string; nextParaId: number } {
+  const rowCnt = table.rows.length;
+  const colCnt = Math.max(1, ...table.rows.map((r) => r.length));
+  const colWidth = Math.max(2000, Math.floor(contentWidth / colCnt));
+  const tableWidth = colWidth * colCnt;
+  const defaultRowHeight = 2400;
+  let nextParaId = paraIdStart;
+
+  const rowsXml = table.rows
+    .map((row, rowIdx) => {
+      const cellsXml = Array.from({ length: colCnt }, (_, colIdx) => {
+        const cell: TableCellData = row[colIdx] ?? {
+          runs: [],
+          isHeader: rowIdx === 0,
+          align: 'left',
+        };
+        const borderFillId = cell.isHeader ? BORDER_FILL.TABLE_HEADER : BORDER_FILL.TABLE_CELL;
+        const paraPrId =
+          cell.align === 'center'
+            ? PARA_PR.TABLE_CENTER
+            : cell.align === 'right'
+              ? PARA_PR.TABLE_RIGHT
+              : PARA_PR.TABLE_LEFT;
+        const runs = cell.isHeader
+          ? cell.runs.map((r) => ({ ...r, charPrId: CHAR_PR.TABLE_HEADER }))
+          : cell.runs;
+        const paraXml = buildParagraphXml(nextParaId++, paraPrId, runs);
+
+        return (
+          `<hp:tc name="" header="${cell.isHeader ? 1 : 0}" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="${borderFillId}">` +
+          `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">` +
+          paraXml +
+          `</hp:subList>` +
+          `<hp:cellAddr colAddr="${colIdx}" rowAddr="${rowIdx}"/>` +
+          `<hp:cellSpan colSpan="1" rowSpan="1"/>` +
+          `<hp:cellSz width="${colWidth}" height="${defaultRowHeight}"/>` +
+          `<hp:cellMargin left="510" right="510" top="280" bottom="280"/>` +
+          `</hp:tc>`
+        );
+      }).join('');
+
+      return `<hp:tr>${cellsXml}</hp:tr>`;
+    })
+    .join('');
+
+  const tblXml =
+    `<hp:p id="${nextParaId++}" paraPrIDRef="${PARA_PR.NORMAL}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">` +
+    `<hp:run charPrIDRef="${CHAR_PR.NORMAL}">` +
+    `<hp:tbl id="${tableId}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="${rowCnt}" colCnt="${colCnt}" cellSpacing="0" borderFillIDRef="${BORDER_FILL.TABLE_CELL}" noAdjust="0">` +
+    `<hp:sz width="${tableWidth}" widthRelTo="ABSOLUTE" height="${rowCnt * defaultRowHeight}" heightRelTo="ABSOLUTE" protect="0"/>` +
+    `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
+    `<hp:outMargin left="0" right="0" top="280" bottom="400"/>` +
+    `<hp:inMargin left="510" right="510" top="280" bottom="280"/>` +
+    rowsXml +
+    `</hp:tbl>` +
+    `<hp:t/>` +
+    `</hp:run>` +
+    `</hp:p>`;
+
+  return { xml: tblXml, nextParaId };
+}
+
+function getPageDimensions(printSettings?: PrintSettings): {
+  width: number;
+  height: number;
+  landscape: 'WIDELY' | 'NARROWLY';
+  marginTop: number;
+  marginBottom: number;
+  marginLeft: number;
+  marginRight: number;
+  contentWidth: number;
+} {
+  const paper = printSettings?.paperSize ?? 'A4';
+  const baseMm =
+    paper === 'Letter'
+      ? { w: 215.9, h: 279.4 }
+      : paper === 'Legal'
+        ? { w: 215.9, h: 355.6 }
+        : paper === 'B5'
+          ? { w: 176, h: 250 }
+          : { w: 210, h: 297 };
+
+  const isLandscape = printSettings?.orientation === 'landscape';
+  const widthMm = isLandscape ? baseMm.h : baseMm.w;
+  const heightMm = isLandscape ? baseMm.w : baseMm.h;
+
+  const marginTop = mmToHwpUnit(printSettings?.margins.top ?? 20);
+  const marginBottom = mmToHwpUnit(printSettings?.margins.bottom ?? 20);
+  const marginLeft = mmToHwpUnit(printSettings?.margins.left ?? 20);
+  const marginRight = mmToHwpUnit(printSettings?.margins.right ?? 20);
+
+  const width = mmToHwpUnit(widthMm);
+  const height = mmToHwpUnit(heightMm);
+  const contentWidth = Math.max(10000, width - marginLeft - marginRight);
+
+  return {
+    width,
+    height,
+    landscape: isLandscape ? 'NARROWLY' : 'WIDELY',
+    marginTop,
+    marginBottom,
+    marginLeft,
+    marginRight,
+    contentWidth,
+  };
+}
+
+function buildSecPrXml(dims: ReturnType<typeof getPageDimensions>): string {
+  return (
+    `<hp:run charPrIDRef="${CHAR_PR.NORMAL}">` +
+    `<hp:secPr id="" textDirection="HORIZONTAL" spaceColumns="1134" tabStop="8000" tabStopVal="4000" tabStopUnit="HWPUNIT" outlineShapeIDRef="0" memoShapeIDRef="0" textVerticalWidthHead="0" masterPageCnt="0">` +
+    `<hp:grid lineGrid="0" charGrid="0" wonggojiFormat="0"/>` +
+    `<hp:startNum pageStartsOn="BOTH" page="0" pic="0" tbl="0" equation="0"/>` +
+    `<hp:visibility hideFirstHeader="0" hideFirstFooter="0" hideFirstMasterPage="0" border="SHOW_ALL" fill="SHOW_ALL" hideFirstPageNum="0" hideFirstEmptyLine="0" showLineNumber="0"/>` +
+    `<hp:lineNumberShape restartType="0" countBy="0" distance="0" startNumber="0"/>` +
+    `<hp:pagePr landscape="${dims.landscape}" width="${dims.width}" height="${dims.height}" gutterType="LEFT_ONLY">` +
+    `<hp:margin header="2834" footer="2834" gutter="0" left="${dims.marginLeft}" right="${dims.marginRight}" top="${dims.marginTop}" bottom="${dims.marginBottom}"/>` +
+    `</hp:pagePr>` +
+    `<hp:footNotePr>` +
+    `<hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/>` +
+    `<hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/>` +
+    `<hp:noteSpacing betweenNotes="283" belowLine="567" aboveLine="850"/>` +
+    `<hp:numbering type="CONTINUOUS" newNum="1"/>` +
+    `<hp:placement place="EACH_COLUMN" beneathText="0"/>` +
+    `</hp:footNotePr>` +
+    `<hp:endNotePr>` +
+    `<hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/>` +
+    `<hp:noteLine length="14692344" type="SOLID" width="0.12 mm" color="#000000"/>` +
+    `<hp:noteSpacing betweenNotes="0" belowLine="567" aboveLine="850"/>` +
+    `<hp:numbering type="CONTINUOUS" newNum="1"/>` +
+    `<hp:placement place="END_OF_DOCUMENT" beneathText="0"/>` +
+    `</hp:endNotePr>` +
+    `<hp:pageBorderFill type="BOTH" borderFillIDRef="${BORDER_FILL.NONE}" textBorder="PAPER" headerInside="0" footerInside="0" fillArea="PAPER">` +
+    `<hp:offset left="1417" right="1417" top="1417" bottom="1417"/>` +
+    `</hp:pageBorderFill>` +
+    `</hp:secPr>` +
+    `<hp:ctrl><hp:colPr id="" type="NEWSPAPER" layout="LEFT" colCount="1" sameSz="1" sameGap="0"/></hp:ctrl>` +
+    `</hp:run>`
+  );
+}
+
+function buildFontFaceGroup(lang: string): string {
+  return (
+    `<hh:fontface lang="${lang}" fontCnt="2">` +
+    `<hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/>` +
+    `<hh:font id="1" face="D2Coding" type="TTF" isEmbedded="0"/>` +
+    `</hh:fontface>`
+  );
+}
+
+function buildCharPrXml(
+  id: number,
+  height: number,
+  options: {
+    fontRef?: number;
+    textColor?: string;
+    shadeColor?: string;
+    bold?: boolean;
+    italic?: boolean;
+    strike?: boolean;
+    underline?: boolean;
+  } = {},
+): string {
+  const fontRef = options.fontRef ?? 0;
+  const textColor = options.textColor ?? '#1E293B';
+  const shadeColor = options.shadeColor ?? 'none';
+  const underlineType = options.underline ? 'BOTTOM' : 'NONE';
+  const strikeShape = options.strike ? 'SOLID' : 'NONE';
+
+  return (
+    `<hh:charPr id="${id}" height="${height}" textColor="${textColor}" shadeColor="${shadeColor}" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="${BORDER_FILL.NONE}">` +
+    `<hh:fontRef hangul="${fontRef}" latin="${fontRef}" hanja="${fontRef}" japanese="${fontRef}" other="${fontRef}" symbol="${fontRef}" user="${fontRef}"/>` +
+    `<hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>` +
+    `<hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>` +
+    `<hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>` +
+    `<hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>` +
+    (options.bold ? '<hh:bold/>' : '') +
+    (options.italic ? '<hh:italic/>' : '') +
+    `<hh:underline type="${underlineType}" shape="SOLID" color="${textColor}"/>` +
+    `<hh:strikeout shape="${strikeShape}" color="${textColor}"/>` +
+    `<hh:outline type="NONE"/>` +
+    `<hh:shadow type="NONE" color="#C0C0C0" offsetX="10" offsetY="10"/>` +
+    `</hh:charPr>`
+  );
+}
+
+function buildParaPrXml(
+  id: number,
+  options: {
+    align?: 'LEFT' | 'CENTER' | 'RIGHT' | 'JUSTIFY';
+    lineSpacing?: number;
+    left?: number;
+    right?: number;
+    intent?: number;
+    prev?: number;
+    next?: number;
+    borderFillId?: number;
+    keepWithNext?: boolean;
+  } = {},
+): string {
+  const align = options.align ?? 'LEFT';
+  const lineSpacing = options.lineSpacing ?? 160;
+  const left = options.left ?? 0;
+  const right = options.right ?? 0;
+  const intent = options.intent ?? 0;
+  const prev = options.prev ?? 0;
+  const next = options.next ?? 400;
+  const borderFillId = options.borderFillId ?? BORDER_FILL.NONE;
+  const keepNext = options.keepWithNext ? 1 : 0;
+
+  return (
+    `<hh:paraPr id="${id}" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">` +
+    `<hh:align horizontal="${align}" vertical="BASELINE"/>` +
+    `<hh:heading type="NONE" idRef="0" level="0"/>` +
+    `<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="${keepNext}" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>` +
+    `<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>` +
+    `<hh:margin>` +
+    `<hc:intent value="${intent}" unit="HWPUNIT"/>` +
+    `<hc:left value="${left}" unit="HWPUNIT"/>` +
+    `<hc:right value="${right}" unit="HWPUNIT"/>` +
+    `<hc:prev value="${prev}" unit="HWPUNIT"/>` +
+    `<hc:next value="${next}" unit="HWPUNIT"/>` +
+    `</hh:margin>` +
+    `<hh:lineSpacing type="PERCENT" value="${lineSpacing}" unit="HWPUNIT"/>` +
+    `<hh:border borderFillIDRef="${borderFillId}" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="1" ignoreMargin="0"/>` +
+    `</hh:paraPr>`
+  );
+}
+
+function buildHeaderXml(baseFontPt: number, lineHeightPercent: number): string {
+  const baseH = Math.round(baseFontPt * 100);
+  const charProperties = [
+    buildCharPrXml(CHAR_PR.NORMAL, baseH),
+    buildCharPrXml(CHAR_PR.BOLD, baseH, { bold: true }),
+    buildCharPrXml(CHAR_PR.ITALIC, baseH, { italic: true }),
+    buildCharPrXml(CHAR_PR.BOLD_ITALIC, baseH, { bold: true, italic: true }),
+    buildCharPrXml(CHAR_PR.STRIKE, baseH, { strike: true, textColor: '#64748B' }),
+    buildCharPrXml(CHAR_PR.CODE_INLINE, Math.round(baseH * 0.9), {
+      fontRef: 1,
+      textColor: '#0F172A',
+      shadeColor: '#F1F5F9',
+    }),
+    buildCharPrXml(CHAR_PR.LINK, baseH, { textColor: '#2563EB', underline: true }),
+    buildCharPrXml(CHAR_PR.MUTED, Math.round(baseH * 0.88), { textColor: '#64748B' }),
+    buildCharPrXml(CHAR_PR.H1, Math.round(baseH * 1.9), { bold: true, textColor: '#0F172A' }),
+    buildCharPrXml(CHAR_PR.H2, Math.round(baseH * 1.5), { bold: true, textColor: '#0F172A' }),
+    buildCharPrXml(CHAR_PR.H3, Math.round(baseH * 1.28), { bold: true, textColor: '#0F172A' }),
+    buildCharPrXml(CHAR_PR.H4, Math.round(baseH * 1.12), { bold: true, textColor: '#1E293B' }),
+    buildCharPrXml(CHAR_PR.H5, Math.round(baseH * 1.04), { bold: true, textColor: '#334155' }),
+    buildCharPrXml(CHAR_PR.H6, baseH, { bold: true, textColor: '#64748B' }),
+    buildCharPrXml(CHAR_PR.CODE_BLOCK, Math.round(baseH * 0.88), { fontRef: 1, textColor: '#0F172A' }),
+    buildCharPrXml(CHAR_PR.QUOTE, baseH, { textColor: '#475569' }),
+    buildCharPrXml(CHAR_PR.TABLE_HEADER, baseH, { bold: true, textColor: '#0F172A' }),
+    buildCharPrXml(CHAR_PR.DOC_TITLE, Math.round(baseH * 2.1), { bold: true, textColor: '#0F172A' }),
+  ];
+
+  const paraProperties = [
+    buildParaPrXml(PARA_PR.NORMAL, { lineSpacing: lineHeightPercent, next: 500 }),
+    buildParaPrXml(PARA_PR.H1, { lineSpacing: 140, prev: 1200, next: 600, keepWithNext: true }),
+    buildParaPrXml(PARA_PR.H2, { lineSpacing: 140, prev: 1000, next: 500, keepWithNext: true }),
+    buildParaPrXml(PARA_PR.H3, { lineSpacing: 145, prev: 800, next: 400, keepWithNext: true }),
+    buildParaPrXml(PARA_PR.H4, { lineSpacing: 145, prev: 650, next: 350, keepWithNext: true }),
+    buildParaPrXml(PARA_PR.H5, { lineSpacing: 150, prev: 500, next: 300, keepWithNext: true }),
+    buildParaPrXml(PARA_PR.H6, { lineSpacing: 150, prev: 450, next: 250, keepWithNext: true }),
+    buildParaPrXml(PARA_PR.LIST_0, { lineSpacing: lineHeightPercent, left: 1200, intent: -600, next: 250 }),
+    buildParaPrXml(PARA_PR.LIST_1, { lineSpacing: lineHeightPercent, left: 2400, intent: -600, next: 220 }),
+    buildParaPrXml(PARA_PR.LIST_2, { lineSpacing: lineHeightPercent, left: 3600, intent: -600, next: 200 }),
+    buildParaPrXml(PARA_PR.QUOTE, {
+      lineSpacing: lineHeightPercent,
+      left: 1200,
+      prev: 200,
+      next: 400,
+      borderFillId: BORDER_FILL.QUOTE_BOX,
+    }),
+    buildParaPrXml(PARA_PR.CODE_BLOCK, {
+      lineSpacing: 135,
+      left: 400,
+      right: 400,
+      prev: 0,
+      next: 0,
+      borderFillId: BORDER_FILL.CODE_BOX,
+    }),
+    buildParaPrXml(PARA_PR.TABLE_LEFT, { align: 'LEFT', lineSpacing: 140, prev: 0, next: 0 }),
+    buildParaPrXml(PARA_PR.TABLE_CENTER, { align: 'CENTER', lineSpacing: 140, prev: 0, next: 0 }),
+    buildParaPrXml(PARA_PR.TABLE_RIGHT, { align: 'RIGHT', lineSpacing: 140, prev: 0, next: 0 }),
+    buildParaPrXml(PARA_PR.HR, {
+      lineSpacing: 100,
+      prev: 400,
+      next: 400,
+      borderFillId: BORDER_FILL.HR_LINE,
+    }),
+    buildParaPrXml(PARA_PR.DOC_META, { lineSpacing: 140, prev: 100, next: 500 }),
+  ];
+
+  const borderFills = [
+    // 1: None
+    `<hh:borderFill id="${BORDER_FILL.NONE}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+      `<hh:slash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:backSlash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:leftBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:rightBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:topBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:bottomBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `</hh:borderFill>`,
+    // 2: Table cell
+    `<hh:borderFill id="${BORDER_FILL.TABLE_CELL}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+      `<hh:slash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:backSlash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:leftBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `<hh:rightBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `<hh:topBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `<hh:bottomBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `</hh:borderFill>`,
+    // 3: Table header cell
+    `<hh:borderFill id="${BORDER_FILL.TABLE_HEADER}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+      `<hh:slash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:backSlash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:leftBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `<hh:rightBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `<hh:topBorder type="SOLID" width="0.12 mm" color="#CBD5E1"/>` +
+      `<hh:bottomBorder type="SOLID" width="0.25 mm" color="#94A3B8"/>` +
+      `<hc:fillBrush><hc:winBrush faceColor="#F1F5F9" hatchColor="#FFFFFF" alpha="0"/></hc:fillBrush>` +
+      `</hh:borderFill>`,
+    // 4: Code block box
+    `<hh:borderFill id="${BORDER_FILL.CODE_BOX}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+      `<hh:slash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:backSlash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:leftBorder type="SOLID" width="0.12 mm" color="#E2E8F0"/>` +
+      `<hh:rightBorder type="SOLID" width="0.12 mm" color="#E2E8F0"/>` +
+      `<hh:topBorder type="SOLID" width="0.12 mm" color="#E2E8F0"/>` +
+      `<hh:bottomBorder type="SOLID" width="0.12 mm" color="#E2E8F0"/>` +
+      `<hc:fillBrush><hc:winBrush faceColor="#F8FAFC" hatchColor="#FFFFFF" alpha="0"/></hc:fillBrush>` +
+      `</hh:borderFill>`,
+    // 5: Blockquote box (left accent border)
+    `<hh:borderFill id="${BORDER_FILL.QUOTE_BOX}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+      `<hh:slash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:backSlash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:leftBorder type="SOLID" width="0.7 mm" color="#94A3B8"/>` +
+      `<hh:rightBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:topBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:bottomBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hc:fillBrush><hc:winBrush faceColor="#F8FAFC" hatchColor="#FFFFFF" alpha="0"/></hc:fillBrush>` +
+      `</hh:borderFill>`,
+    // 6: Horizontal rule (bottom line)
+    `<hh:borderFill id="${BORDER_FILL.HR_LINE}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+      `<hh:slash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:backSlash type="NONE" Crooked="0" isCounter="0"/>` +
+      `<hh:leftBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:rightBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:topBorder type="NONE" width="0.1 mm" color="#000000"/>` +
+      `<hh:bottomBorder type="SOLID" width="0.25 mm" color="#CBD5E1"/>` +
+      `</hh:borderFill>`,
+  ];
+
+  const langs = ['HANGUL', 'LATIN', 'HANJA', 'JAPANESE', 'OTHER', 'SYMBOL', 'USER'];
+
+  return (
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<hh:head xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hp10="http://www.hancom.co.kr/hwpml/2016/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hhs="http://www.hancom.co.kr/hwpml/2011/history" xmlns:hm="http://www.hancom.co.kr/hwpml/2011/master-page" xmlns:hpf="http://www.hancom.co.kr/schema/2011/hpf" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf/" version="1.4" secCnt="1">` +
+    `<hh:beginNum page="1" footnote="1" endnote="1" pic="1" tbl="1" equation="1"/>` +
+    `<hh:refList>` +
+    `<hh:fontfaces itemCnt="${langs.length}">${langs.map(buildFontFaceGroup).join('')}</hh:fontfaces>` +
+    `<hh:borderFills itemCnt="${borderFills.length}">${borderFills.join('')}</hh:borderFills>` +
+    `<hh:charProperties itemCnt="${charProperties.length}">${charProperties.join('')}</hh:charProperties>` +
+    `<hh:tabProperties itemCnt="1"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/></hh:tabProperties>` +
+    `<hh:numberings itemCnt="1"><hh:numbering id="1" start="0"><hh:paraHead start="1" level="1" align="LEFT" useInstWidth="1" autoIndent="1" widthAdjust="0" textOffsetType="PERCENT" textOffset="50" numFormat="DIGIT" charPrIDRef="4294967295" checkable="0">^1.</hh:paraHead></hh:numbering></hh:numberings>` +
+    `<hh:paraProperties itemCnt="${paraProperties.length}">${paraProperties.join('')}</hh:paraProperties>` +
+    `<hh:styles itemCnt="1"><hh:style id="0" type="PARA" name="바탕글" engName="Normal" paraPrIDRef="0" charPrIDRef="0" nextStyleIDRef="0" langID="1042" lockForm="0"/></hh:styles>` +
+    `</hh:refList>` +
+    `<hh:compatibleDocument targetProgram="HWP201X"><hh:layoutCompatibility/></hh:compatibleDocument>` +
+    `<hh:docOption><hh:linkinfo path="" pageInherit="0" footnoteInherit="0"/></hh:docOption>` +
+    `<hh:trackchageConfig flags="56"/>` +
+    `</hh:head>`
+  );
+}
+
+function appendFrontmatterParagraphs(
+  frontmatter: FrontmatterData,
+  pushParagraph: (paraPrId: number, runs: StyledRun[], pageBreak?: boolean) => void,
+): void {
+  if (frontmatter.title) {
+    pushParagraph(PARA_PR.H1, [{ text: frontmatter.title, charPrId: CHAR_PR.DOC_TITLE }]);
+  }
+  if (frontmatter.description) {
+    pushParagraph(PARA_PR.DOC_META, [{ text: frontmatter.description, charPrId: CHAR_PR.MUTED }]);
+  }
+  const metaParts: string[] = [];
+  if (frontmatter.author) metaParts.push(`작성: ${frontmatter.author}`);
+  if (frontmatter.date) metaParts.push(`날짜: ${frontmatter.date}`);
+  if (frontmatter.tags && frontmatter.tags.length > 0) {
+    metaParts.push(frontmatter.tags.map((tag) => `#${tag}`).join(' '));
+  }
+  if (metaParts.length > 0) {
+    pushParagraph(PARA_PR.DOC_META, [{ text: metaParts.join('  |  '), charPrId: CHAR_PR.MUTED }]);
+  }
+}
+
+function parseAlignFromToken(token: Token): 'left' | 'center' | 'right' {
+  const style = String(token.attrGet('style') ?? '');
+  if (/text-align\s*:\s*center/i.test(style)) return 'center';
+  if (/text-align\s*:\s*right/i.test(style)) return 'right';
+  return 'left';
+}
+
+function convertMarkdownToSection(
+  markdown: string,
+  dims: ReturnType<typeof getPageDimensions>,
+  hrAsPageBreak: boolean,
+): { sectionXml: string; plainText: string; frontmatter: FrontmatterData } {
+  const { data: frontmatter, body } = parseFrontmatter(markdown);
+  const md = new MarkdownIt({
+    html: true,
+    linkify: true,
+    typographer: true,
+    breaks: false,
+  });
+
+  const tokens = md.parse(body, {});
+  const blocks: string[] = [];
+  const plainLines: string[] = [];
+
+  let nextParaId = 1;
+  let nextTableId = 1000;
+  let attachedSecPr = false;
+  const secPrXml = buildSecPrXml(dims);
+
+  const pushParagraph = (paraPrId: number, runs: StyledRun[], pageBreak = false) => {
+    const useSecPr = !attachedSecPr;
+    if (useSecPr) {
+      attachedSecPr = true;
+    }
+    blocks.push(
+      buildParagraphXml(nextParaId++, paraPrId, runs, {
+        pageBreak,
+        secPrXml: useSecPr ? secPrXml : undefined,
+      }),
+    );
+    const text = runs.map((r) => r.text).join('').trim();
+    if (text) {
+      plainLines.push(text);
+    }
+  };
+
+  appendFrontmatterParagraphs(frontmatter, pushParagraph);
+
+  const listStack: Array<{ type: 'ul' | 'ol'; counter: number }> = [];
+  let blockquoteDepth = 0;
+  let pendingPageBreak = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+
+    if (token.type === 'heading_open') {
+      const level = Math.min(6, Math.max(1, Number.parseInt(token.tag.slice(1), 10) || 1));
+      const inlineToken = tokens[i + 1];
+      const headingCharPr = [
+        CHAR_PR.H1,
+        CHAR_PR.H2,
+        CHAR_PR.H3,
+        CHAR_PR.H4,
+        CHAR_PR.H5,
+        CHAR_PR.H6,
+      ][level - 1];
+      const headingParaPr = [
+        PARA_PR.H1,
+        PARA_PR.H2,
+        PARA_PR.H3,
+        PARA_PR.H4,
+        PARA_PR.H5,
+        PARA_PR.H6,
+      ][level - 1];
+      const runs = inlineToken?.type === 'inline' ? inlineTokensToRuns(inlineToken.children, headingCharPr) : [];
+      pushParagraph(headingParaPr, runs, pendingPageBreak);
+      pendingPageBreak = false;
+      i += 2; // skip inline + heading_close
+      continue;
+    }
+
+    if (token.type === 'blockquote_open') {
+      blockquoteDepth += 1;
+      continue;
+    }
+    if (token.type === 'blockquote_close') {
+      blockquoteDepth = Math.max(0, blockquoteDepth - 1);
+      continue;
+    }
+
+    if (token.type === 'bullet_list_open') {
+      listStack.push({ type: 'ul', counter: 0 });
+      continue;
+    }
+    if (token.type === 'ordered_list_open') {
+      const startAttr = token.attrGet('start');
+      const startNum = startAttr != null ? Number.parseInt(String(startAttr), 10) || 1 : 1;
+      listStack.push({ type: 'ol', counter: startNum - 1 });
+      continue;
+    }
+    if (token.type === 'bullet_list_close' || token.type === 'ordered_list_close') {
+      listStack.pop();
+      continue;
+    }
+
+    if (token.type === 'list_item_open') {
+      const top = listStack[listStack.length - 1];
+      if (top) {
+        top.counter += 1;
+      }
+      continue;
+    }
+
+    if (token.type === 'paragraph_open') {
+      const inlineToken = tokens[i + 1];
+      const baseCharPr = blockquoteDepth > 0 ? CHAR_PR.QUOTE : CHAR_PR.NORMAL;
+      let runs = inlineToken?.type === 'inline' ? inlineTokensToRuns(inlineToken.children, baseCharPr) : [];
+
+      if (listStack.length > 0) {
+        const depth = Math.min(2, listStack.length - 1);
+        const top = listStack[listStack.length - 1];
+        const listParaPr = [PARA_PR.LIST_0, PARA_PR.LIST_1, PARA_PR.LIST_2][depth];
+
+        // Check for GFM task list prefix "[ ] " or "[x] "
+        let prefix = top.type === 'ol' ? `${top.counter}. ` : depth === 0 ? '• ' : depth === 1 ? '◦ ' : '▪ ';
+        if (runs.length > 0) {
+          const taskMatch = runs[0].text.match(/^\[([ xX])\]\s+(.*)$/);
+          if (taskMatch) {
+            prefix = taskMatch[1].toLowerCase() === 'x' ? '☑ ' : '☐ ';
+            runs = [{ ...runs[0], text: taskMatch[2] }, ...runs.slice(1)];
+          }
+        }
+
+        runs = [{ text: prefix, charPrId: baseCharPr }, ...runs];
+        pushParagraph(listParaPr, runs, pendingPageBreak);
+      } else if (blockquoteDepth > 0) {
+        pushParagraph(PARA_PR.QUOTE, runs, pendingPageBreak);
+      } else {
+        pushParagraph(PARA_PR.NORMAL, runs, pendingPageBreak);
+      }
+      pendingPageBreak = false;
+      i += 2; // skip inline + paragraph_close
+      continue;
+    }
+
+    if (token.type === 'fence' || token.type === 'code_block') {
+      const codeLines = token.content.replace(/\r?\n$/, '').split(/\r?\n/);
+      const lang = token.type === 'fence' ? token.info.trim().split(/\s+/)[0] : '';
+      if (lang) {
+        pushParagraph(PARA_PR.CODE_BLOCK, [{ text: `[${lang}]`, charPrId: CHAR_PR.MUTED }], pendingPageBreak);
+        pendingPageBreak = false;
+      }
+      for (const line of codeLines) {
+        pushParagraph(PARA_PR.CODE_BLOCK, [{ text: line || ' ', charPrId: CHAR_PR.CODE_BLOCK }], pendingPageBreak);
+        pendingPageBreak = false;
+      }
+      continue;
+    }
+
+    if (token.type === 'hr') {
+      if (hrAsPageBreak) {
+        pendingPageBreak = true;
+      } else {
+        pushParagraph(PARA_PR.HR, [{ text: ' ', charPrId: CHAR_PR.NORMAL }], pendingPageBreak);
+        pendingPageBreak = false;
+      }
+      continue;
+    }
+
+    if (token.type === 'html_block') {
+      const trimmed = token.content.trim();
+      if (/^(?:<!--\s*page-?break\s*-->|\\pagebreak|<div\s+class=["']page-break["']\s*>\s*<\/div>)$/i.test(trimmed)) {
+        pendingPageBreak = true;
+      }
+      continue;
+    }
+
+    if (token.type === 'table_open') {
+      if (!attachedSecPr) {
+        pushParagraph(PARA_PR.NORMAL, []);
+      }
+      const rows: TableCellData[][] = [];
+      let currentRow: TableCellData[] = [];
+      let inHeader = false;
+      let j = i + 1;
+      for (; j < tokens.length; j += 1) {
+        const t = tokens[j];
+        if (t.type === 'table_close') break;
+        if (t.type === 'thead_open') inHeader = true;
+        else if (t.type === 'thead_close') inHeader = false;
+        else if (t.type === 'tr_open') currentRow = [];
+        else if (t.type === 'tr_close') rows.push(currentRow);
+        else if (t.type === 'th_open' || t.type === 'td_open') {
+          const align = parseAlignFromToken(t);
+          const cellInline = tokens[j + 1];
+          const runs = cellInline?.type === 'inline' ? inlineTokensToRuns(cellInline.children, CHAR_PR.NORMAL) : [];
+          currentRow.push({ runs, isHeader: inHeader || t.type === 'th_open', align });
+          if (cellInline?.type === 'inline') {
+            j += 1;
+          }
+        }
+      }
+      if (rows.length > 0) {
+        const tableResult = buildTableXml(nextTableId++, nextParaId, { rows }, dims.contentWidth);
+        blocks.push(tableResult.xml);
+        nextParaId = tableResult.nextParaId;
+        for (const r of rows) {
+          plainLines.push(r.map((c) => c.runs.map((run) => run.text).join('')).join('\t'));
+        }
+      }
+      i = j;
+      continue;
+    }
+  }
+
+  if (blocks.length === 0) {
+    pushParagraph(PARA_PR.NORMAL, []);
+  }
+
+  const sectionXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<hs:sec xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hp10="http://www.hancom.co.kr/hwpml/2016/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hhs="http://www.hancom.co.kr/hwpml/2011/history" xmlns:hm="http://www.hancom.co.kr/hwpml/2011/master-page" xmlns:hpf="http://www.hancom.co.kr/schema/2011/hpf" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf/">` +
+    blocks.join('') +
+    `</hs:sec>`;
+
+  return {
+    sectionXml,
+    plainText: plainLines.join('\n'),
+    frontmatter,
+  };
+}
+
+export function buildHwpxArchive({ markdown, title, printSettings }: BuildHwpxOptions): Uint8Array<ArrayBuffer> {
+  const dims = getPageDimensions(printSettings);
+  const baseFontPt = printSettings ? Math.max(8, Math.min(20, Math.round(printSettings.fontSize * 0.72))) : 10;
+  const lineHeightPercent = printSettings
+    ? Math.max(110, Math.min(250, Math.round(printSettings.lineHeight * 100)))
+    : 160;
+  const hrAsPageBreak = printSettings?.hrAsPageBreak ?? false;
+
+  const { sectionXml, plainText, frontmatter } = convertMarkdownToSection(markdown, dims, hrAsPageBreak);
+  const docTitle = title?.trim() || frontmatter.title?.trim() || '문서';
+  const author = frontmatter.author?.trim() || '먹(Meok)';
+  const description = frontmatter.description?.trim() || '';
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const headerXml = buildHeaderXml(baseFontPt, lineHeightPercent);
+
+  const versionXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" tagetApplication="WORDPROCESSOR" major="5" minor="1" micro="0" buildNumber="0" os="1" xmlVersion="1.4" application="Meok" appVersion="1.4.0"/>`;
+
+  const containerXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:hpf="http://www.hancom.co.kr/schema/2011/hpf">` +
+    `<ocf:rootfiles>` +
+    `<ocf:rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/>` +
+    `<ocf:rootfile full-path="Preview/PrvText.txt" media-type="text/plain"/>` +
+    `</ocf:rootfiles>` +
+    `</ocf:container>`;
+
+  const manifestXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<odf:manifest xmlns:odf="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>`;
+
+  const containerRdf =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+    `<rdf:Description rdf:about=""><ns0:hasPart xmlns:ns0="http://www.hancom.co.kr/hwpml/2016/meta/pkg#" rdf:resource="Contents/header.xml"/></rdf:Description>` +
+    `<rdf:Description rdf:about="Contents/header.xml"><rdf:type rdf:resource="http://www.hancom.co.kr/hwpml/2016/meta/pkg#HeaderFile"/></rdf:Description>` +
+    `<rdf:Description rdf:about=""><ns0:hasPart xmlns:ns0="http://www.hancom.co.kr/hwpml/2016/meta/pkg#" rdf:resource="Contents/section0.xml"/></rdf:Description>` +
+    `<rdf:Description rdf:about="Contents/section0.xml"><rdf:type rdf:resource="http://www.hancom.co.kr/hwpml/2016/meta/pkg#SectionFile"/></rdf:Description>` +
+    `<rdf:Description rdf:about=""><rdf:type rdf:resource="http://www.hancom.co.kr/hwpml/2016/meta/pkg#Document"/></rdf:Description>` +
+    `</rdf:RDF>`;
+
+  const contentHpf =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<opf:package xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hp10="http://www.hancom.co.kr/hwpml/2016/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hhs="http://www.hancom.co.kr/hwpml/2011/history" xmlns:hm="http://www.hancom.co.kr/hwpml/2011/master-page" xmlns:hpf="http://www.hancom.co.kr/schema/2011/hpf" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf/" version="" unique-identifier="" id="">` +
+    `<opf:metadata>` +
+    `<opf:title>${escapeXml(docTitle)}</opf:title>` +
+    `<opf:language>ko</opf:language>` +
+    `<opf:meta name="creator" content="text">${escapeXml(author)}</opf:meta>` +
+    `<opf:meta name="subject" content="text">${escapeXml(description)}</opf:meta>` +
+    `<opf:meta name="CreatedDate" content="text">${nowIso}</opf:meta>` +
+    `<opf:meta name="ModifiedDate" content="text">${nowIso}</opf:meta>` +
+    `</opf:metadata>` +
+    `<opf:manifest>` +
+    `<opf:item id="header" href="Contents/header.xml" media-type="application/xml"/>` +
+    `<opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/>` +
+    `<opf:item id="settings" href="settings.xml" media-type="application/xml"/>` +
+    `</opf:manifest>` +
+    `<opf:spine>` +
+    `<opf:itemref idref="header" linear="yes"/>` +
+    `<opf:itemref idref="section0" linear="yes"/>` +
+    `</opf:spine>` +
+    `</opf:package>`;
+
+  const settingsXml =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n` +
+    `<ha:HWPApplicationSetting xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0">` +
+    `<ha:CaretPosition listIDRef="0" paraIDRef="0" pos="0"/>` +
+    `</ha:HWPApplicationSetting>`;
+
+  return buildZipArchive([
+    { name: 'mimetype', data: encodeUtf8('application/hwp+zip') },
+    { name: 'version.xml', data: encodeUtf8(versionXml) },
+    { name: 'META-INF/container.xml', data: encodeUtf8(containerXml) },
+    { name: 'META-INF/manifest.xml', data: encodeUtf8(manifestXml) },
+    { name: 'META-INF/container.rdf', data: encodeUtf8(containerRdf) },
+    { name: 'Contents/header.xml', data: encodeUtf8(headerXml) },
+    { name: 'Contents/section0.xml', data: encodeUtf8(sectionXml) },
+    { name: 'Contents/content.hpf', data: encodeUtf8(contentHpf) },
+    { name: 'settings.xml', data: encodeUtf8(settingsXml) },
+    { name: 'Preview/PrvText.txt', data: encodeUtf8(plainText.slice(0, 4096)) },
+  ]);
+}

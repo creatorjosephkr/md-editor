@@ -14,6 +14,7 @@ import {
   buildStandaloneHtmlDocument,
   resolveDocumentTitle,
 } from './lib/documentHtml';
+import { buildHwpxArchive } from './lib/hwpx';
 import { renderMarkdown } from './lib/markdown';
 import { useAppStore } from './store/useAppStore';
 import type { TocItem } from './types/document';
@@ -192,6 +193,40 @@ export function App() {
       store.showToast(result.error, 'error');
     }
   }, [docTitle, rendered, store]);
+
+  const handleExportHwpx = useCallback(async () => {
+    try {
+      const hwpxBytes = buildHwpxArchive({
+        markdown: activeTab.content,
+        title: docTitle,
+        printSettings: store.printSettings,
+      });
+
+      if (!window.electronAPI) {
+        const blob = new Blob([hwpxBytes], { type: 'application/hwp+zip' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${docTitle}.hwpx`;
+        a.click();
+        URL.revokeObjectURL(url);
+        store.showToast('HWPX 파일을 내보냈습니다.', 'success');
+        return;
+      }
+
+      const result = await window.electronAPI.saveHwpxAsDialog(docTitle, hwpxBytes);
+      if (result.ok && result.filePath) {
+        store.showToast(`HWPX 저장 완료: ${result.filePath}`, 'success');
+      } else if (!result.canceled && result.error) {
+        store.showToast(result.error, 'error');
+      }
+    } catch (error) {
+      store.showToast(
+        error instanceof Error ? error.message : 'HWPX 변환 중 오류가 발생했습니다.',
+        'error',
+      );
+    }
+  }, [activeTab.content, docTitle, store]);
 
   // Menu actions & OS open-file listener
   useEffect(() => {
@@ -529,6 +564,7 @@ export function App() {
                     onScrollRatio={showEditor ? handlePreviewScrollRatio : undefined}
                     onCopyPreview={() => void handleCopyPreview()}
                     onExportHtml={() => void handleExportHtml()}
+                    onExportHwpx={() => void handleExportHwpx()}
                     onFocusPane={() => {
                       lastFocusedPaneRef.current = 'preview';
                     }}

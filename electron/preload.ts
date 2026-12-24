@@ -13,6 +13,8 @@ const api: ElectronAPI = {
     ipcRenderer.invoke('file:save-as-dialog', defaultName, content),
   saveHtmlAsDialog: (defaultName: string, htmlContent: string) =>
     ipcRenderer.invoke('file:save-html-dialog', defaultName, htmlContent),
+  saveHwpxAsDialog: (defaultName: string, hwpxBytes: Uint8Array) =>
+    ipcRenderer.invoke('file:save-hwpx-dialog', defaultName, hwpxBytes),
   createFileInFolder: (folderPath: string, fileName: string) =>
     ipcRenderer.invoke('folder:create-file', folderPath, fileName),
   pickImageDialog: (baseDir: string | null) => ipcRenderer.invoke('file:pick-image', baseDir),
