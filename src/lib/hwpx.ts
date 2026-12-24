@@ -66,10 +66,14 @@ interface TableCellData {
   runs: StyledRun[];
   isHeader: boolean;
   align: 'left' | 'center' | 'right';
+  colSpan?: number;
+  rowSpan?: number;
 }
 
 interface TableData {
   rows: TableCellData[][];
+  hasExplicitGrid?: boolean;
+  colCount?: number;
 }
 
 // HWPUNIT conversion: 1 inch = 7200 HWPUNIT, 1 mm = 7200 / 25.4 ≈ 283.4646 HWPUNIT
@@ -421,6 +425,230 @@ function resolveInlineCharPr(style: InlineStyleState, baseCharPr: number): numbe
   return CHAR_PR.NORMAL;
 }
 
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+    })
+    .replace(/&amp;/gi, '&');
+}
+
+function getHtmlAttr(attrs: string, name: string): string | null {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const match = attrs.match(re);
+  if (!match) return null;
+  return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? '');
+}
+
+function parseAlignFromAttrs(attrs: string): 'left' | 'center' | 'right' {
+  const style = getHtmlAttr(attrs, 'style') ?? '';
+  if (/text-align\s*:\s*center/i.test(style)) return 'center';
+  if (/text-align\s*:\s*right/i.test(style)) return 'right';
+  const align = (getHtmlAttr(attrs, 'align') ?? '').trim().toLowerCase();
+  if (align === 'center') return 'center';
+  if (align === 'right') return 'right';
+  return 'left';
+}
+
+function parseHtmlInlineToRuns(
+  html: string,
+  baseCharPr: number = CHAR_PR.NORMAL,
+  imageCtx?: ImageContext,
+): StyledRun[] {
+  const runs: StyledRun[] = [];
+  const style: InlineStyleState = {
+    bold: false,
+    italic: false,
+    strike: false,
+    code: false,
+    linkHref: null,
+  };
+
+  const pushText = (text: string, charPrId: number) => {
+    if (!text) return;
+    const prev = runs[runs.length - 1];
+    if (prev && !prev.image && prev.charPrId === charPrId) {
+      prev.text += text;
+    } else {
+      runs.push({ text, charPrId });
+    }
+  };
+
+  const pushImageOrFallback = (src: string, alt: string) => {
+    const registered = registerEmbeddedImage(src, imageCtx);
+    if (registered) {
+      runs.push({
+        text: '',
+        charPrId: CHAR_PR.NORMAL,
+        image: {
+          imageId: registered.id,
+          widthPx: registered.widthPx,
+          heightPx: registered.heightPx,
+          alt,
+        },
+      });
+    } else {
+      pushText(src ? `[이미지: ${alt} (${src})]` : `[이미지: ${alt}]`, CHAR_PR.MUTED);
+    }
+  };
+
+  const tagRegex = /<!--[\s\S]*?-->|<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagRegex.exec(html)) !== null) {
+    if (match.index > lastIndex) {
+      const rawText = html.slice(lastIndex, match.index).replace(/\s+/g, ' ');
+      const decoded = decodeHtmlEntities(rawText);
+      if (decoded) {
+        pushText(decoded, resolveInlineCharPr(style, baseCharPr));
+      }
+    }
+    lastIndex = tagRegex.lastIndex;
+
+    const fullTag = match[0];
+    if (fullTag.startsWith('<!--')) continue;
+
+    const isClosing = fullTag.startsWith('</');
+    const tagName = (match[1] ?? '').toLowerCase();
+    const attrs = match[2] ?? '';
+
+    if (tagName === 'br') {
+      pushText('\n', resolveInlineCharPr(style, baseCharPr));
+    } else if (tagName === 'p' || tagName === 'div') {
+      if (isClosing && runs.length > 0) {
+        const last = runs[runs.length - 1];
+        if (!last.image && !last.text.endsWith('\n')) {
+          pushText('\n', resolveInlineCharPr(style, baseCharPr));
+        }
+      }
+    } else if (tagName === 'strong' || tagName === 'b') {
+      style.bold = !isClosing;
+    } else if (tagName === 'em' || tagName === 'i') {
+      style.italic = !isClosing;
+    } else if (tagName === 's' || tagName === 'del' || tagName === 'strike') {
+      style.strike = !isClosing;
+    } else if (tagName === 'code') {
+      style.code = !isClosing;
+    } else if (tagName === 'a') {
+      if (!isClosing) {
+        style.linkHref = getHtmlAttr(attrs, 'href');
+      } else {
+        if (style.linkHref && /^https?:\/\//i.test(style.linkHref)) {
+          pushText(` (${style.linkHref})`, CHAR_PR.MUTED);
+        }
+        style.linkHref = null;
+      }
+    } else if (tagName === 'img' && !isClosing) {
+      const src = (getHtmlAttr(attrs, 'src') ?? '').trim();
+      const alt = (getHtmlAttr(attrs, 'alt') ?? '').trim() || '이미지';
+      if (src) {
+        pushImageOrFallback(src, alt);
+      }
+    }
+  }
+
+  if (lastIndex < html.length) {
+    const rawText = html.slice(lastIndex).replace(/\s+/g, ' ');
+    const decoded = decodeHtmlEntities(rawText);
+    if (decoded) {
+      pushText(decoded, resolveInlineCharPr(style, baseCharPr));
+    }
+  }
+
+  // Trim leading/trailing whitespace-only text
+  while (runs.length > 0 && !runs[0].image) {
+    runs[0].text = runs[0].text.replace(/^[\s\n]+/, '');
+    if (!runs[0].text) runs.shift();
+    else break;
+  }
+  while (runs.length > 0 && !runs[runs.length - 1].image) {
+    runs[runs.length - 1].text = runs[runs.length - 1].text.replace(/[\s\n]+$/, '');
+    if (!runs[runs.length - 1].text) runs.pop();
+    else break;
+  }
+
+  return runs;
+}
+
+function parseHtmlTableToTableData(html: string, imageCtx?: ImageContext): TableData | null {
+  const rows: TableCellData[][] = [];
+  let inHeaderSection = false;
+  let currentRow: TableCellData[] | null = null;
+  let currentCellAttrs = '';
+  let currentCellTag: 'th' | 'td' | null = null;
+  let currentCellStart = -1;
+  let nestedTableDepth = 0;
+
+  const tokenRegex = /<!--[\s\S]*?-->|<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRegex.exec(html)) !== null) {
+    const fullTag = match[0];
+    if (fullTag.startsWith('<!--')) continue;
+
+    const isClosing = fullTag.startsWith('</');
+    const tagName = (match[1] ?? '').toLowerCase();
+    const attrs = match[2] ?? '';
+
+    if (tagName === 'table') {
+      if (!isClosing) nestedTableDepth += 1;
+      else nestedTableDepth = Math.max(0, nestedTableDepth - 1);
+      continue;
+    }
+
+    if (nestedTableDepth !== 1) continue;
+
+    if (tagName === 'thead') {
+      inHeaderSection = !isClosing;
+    } else if (tagName === 'tbody' || tagName === 'tfoot') {
+      if (!isClosing) inHeaderSection = false;
+    } else if (tagName === 'tr') {
+      if (!isClosing) {
+        currentRow = [];
+      } else {
+        if (currentRow && currentRow.length > 0) {
+          rows.push(currentRow);
+        }
+        currentRow = null;
+      }
+    } else if ((tagName === 'th' || tagName === 'td') && currentRow) {
+      if (!isClosing) {
+        currentCellTag = tagName;
+        currentCellAttrs = attrs;
+        currentCellStart = tokenRegex.lastIndex;
+      } else if (currentCellTag === tagName && currentCellStart >= 0) {
+        const innerHtml = html.slice(currentCellStart, match.index);
+        const rawColSpan = Number.parseInt(getHtmlAttr(currentCellAttrs, 'colspan') ?? '1', 10);
+        const rawRowSpan = Number.parseInt(getHtmlAttr(currentCellAttrs, 'rowspan') ?? '1', 10);
+        const colSpan = Number.isFinite(rawColSpan) && rawColSpan > 1 ? rawColSpan : 1;
+        const rowSpan = Number.isFinite(rawRowSpan) && rawRowSpan > 1 ? rawRowSpan : 1;
+        const align = parseAlignFromAttrs(currentCellAttrs);
+        const isHeader = inHeaderSection || tagName === 'th';
+        const runs = parseHtmlInlineToRuns(innerHtml, CHAR_PR.NORMAL, imageCtx);
+
+        currentRow.push({ runs, isHeader, align, colSpan, rowSpan });
+        currentCellTag = null;
+        currentCellStart = -1;
+        currentCellAttrs = '';
+      }
+    }
+  }
+
+  if (rows.length === 0) return null;
+  return { rows, hasExplicitGrid: true };
+}
+
 function inlineTokensToRuns(
   children: Token[] | null | undefined,
   baseCharPr: number = CHAR_PR.NORMAL,
@@ -515,8 +743,33 @@ function inlineTokensToRuns(
         break;
       }
       case 'html_inline': {
-        if (/^<br\s*\/?>$/i.test(child.content.trim())) {
+        const trimmed = child.content.trim();
+        if (/^<br\s*\/?>$/i.test(trimmed)) {
           pushText('\n', resolveInlineCharPr(style, baseCharPr));
+        } else if (/^<(strong|b)\b[^>]*>$/i.test(trimmed)) {
+          style.bold = true;
+        } else if (/^<\/(strong|b)>$/i.test(trimmed)) {
+          style.bold = false;
+        } else if (/^<(em|i)\b[^>]*>$/i.test(trimmed)) {
+          style.italic = true;
+        } else if (/^<\/(em|i)>$/i.test(trimmed)) {
+          style.italic = false;
+        } else if (/^<(s|del|strike)\b[^>]*>$/i.test(trimmed)) {
+          style.strike = true;
+        } else if (/^<\/(s|del|strike)>$/i.test(trimmed)) {
+          style.strike = false;
+        } else if (/^<code\b[^>]*>$/i.test(trimmed)) {
+          style.code = true;
+        } else if (/^<\/code>$/i.test(trimmed)) {
+          style.code = false;
+        } else if (/^<a\b([^>]*)>$/i.test(trimmed)) {
+          const m = trimmed.match(/^<a\b([^>]*)>$/i);
+          style.linkHref = m ? getHtmlAttr(m[1], 'href') : null;
+        } else if (/^<\/a>$/i.test(trimmed)) {
+          if (style.linkHref && /^https?:\/\//i.test(style.linkHref)) {
+            pushText(` (${style.linkHref})`, CHAR_PR.MUTED);
+          }
+          style.linkHref = null;
         } else {
           for (const img of extractImgTagsFromHtml(child.content)) {
             pushImageOrFallback(img.src, img.alt);
@@ -535,12 +788,15 @@ function inlineTokensToRuns(
   return runs;
 }
 
-function buildPictureXml(image: EmbeddedImageRun, imageCtx: ImageContext, maxWidthOverride?: number): string {
+function computeScaledPictureSize(
+  image: EmbeddedImageRun,
+  maxWidthHwp: number,
+  maxHeightHwp: number,
+): { orgW: number; orgH: number; curW: number; curH: number } {
   const orgW = Math.max(75, Math.round(image.widthPx * PX_TO_HWPUNIT));
   const orgH = Math.max(75, Math.round(image.heightPx * PX_TO_HWPUNIT));
-
-  const maxW = Math.max(2000, maxWidthOverride ?? imageCtx.maxWidthHwp);
-  const maxH = Math.max(2000, imageCtx.maxHeightHwp);
+  const maxW = Math.max(2000, maxWidthHwp);
+  const maxH = Math.max(2000, maxHeightHwp);
 
   let scale = 1;
   if (orgW > maxW) {
@@ -550,12 +806,28 @@ function buildPictureXml(image: EmbeddedImageRun, imageCtx: ImageContext, maxWid
     scale = Math.min(scale, maxH / orgH);
   }
 
-  const curW = Math.max(75, Math.round(orgW * scale));
-  const curH = Math.max(75, Math.round(orgH * scale));
+  return {
+    orgW,
+    orgH,
+    curW: Math.max(75, Math.round(orgW * scale)),
+    curH: Math.max(75, Math.round(orgH * scale)),
+  };
+}
+
+function buildPictureXml(
+  image: EmbeddedImageRun,
+  imageCtx: ImageContext,
+  options: { maxWidthOverride?: number; maxHeightOverride?: number; inTableCell?: boolean } = {},
+): string {
+  const maxW = options.maxWidthOverride ?? imageCtx.maxWidthHwp;
+  const maxH = options.maxHeightOverride ?? imageCtx.maxHeightHwp;
+  const { orgW, orgH, curW, curH } = computeScaledPictureSize(image, maxW, maxH);
   const scaleX = Number((curW / orgW).toFixed(6));
   const scaleY = Number((curH / orgH).toFixed(6));
   const picId = imageCtx.nextPicId++;
   const instId = picId + 100000;
+  const outMarginBottom = options.inTableCell ? 0 : 280;
+  const outMarginTop = options.inTableCell ? 0 : 140;
 
   return (
     `<hp:pic id="${picId}" zOrder="0" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="${instId}" reverse="0">` +
@@ -582,14 +854,22 @@ function buildPictureXml(image: EmbeddedImageRun, imageCtx: ImageContext, maxWid
     `<hp:effects/>` +
     `<hp:sz width="${curW}" widthRelTo="ABSOLUTE" height="${curH}" heightRelTo="ABSOLUTE" protect="0"/>` +
     `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
-    `<hp:outMargin left="0" right="0" top="140" bottom="280"/>` +
+    `<hp:outMargin left="0" right="0" top="${outMarginTop}" bottom="${outMarginBottom}"/>` +
     `</hp:pic>`
   );
 }
 
-function buildRunXml(run: StyledRun, imageCtx?: ImageContext, maxImageWidth?: number): string {
+function buildRunXml(
+  run: StyledRun,
+  imageCtx?: ImageContext,
+  options: { maxImageWidth?: number; maxImageHeight?: number; inTableCell?: boolean } = {},
+): string {
   if (run.image && imageCtx) {
-    const picXml = buildPictureXml(run.image, imageCtx, maxImageWidth);
+    const picXml = buildPictureXml(run.image, imageCtx, {
+      maxWidthOverride: options.maxImageWidth,
+      maxHeightOverride: options.maxImageHeight,
+      inTableCell: options.inTableCell,
+    });
     return `<hp:run charPrIDRef="${run.charPrId}">${picXml}<hp:t/></hp:run>`;
   }
   const lines = run.text.split('\n');
@@ -604,13 +884,28 @@ function buildParagraphXml(
   paraId: number,
   paraPrId: number,
   runs: StyledRun[],
-  options: { pageBreak?: boolean; secPrXml?: string; imageCtx?: ImageContext; maxImageWidth?: number } = {},
+  options: {
+    pageBreak?: boolean;
+    secPrXml?: string;
+    imageCtx?: ImageContext;
+    maxImageWidth?: number;
+    maxImageHeight?: number;
+    inTableCell?: boolean;
+  } = {},
 ): string {
   const pageBreakAttr = options.pageBreak ? '1' : '0';
   const secRun = options.secPrXml ?? '';
   const bodyRuns =
     runs.length > 0
-      ? runs.map((run) => buildRunXml(run, options.imageCtx, options.maxImageWidth)).join('')
+      ? runs
+          .map((run) =>
+            buildRunXml(run, options.imageCtx, {
+              maxImageWidth: options.maxImageWidth,
+              maxImageHeight: options.maxImageHeight,
+              inTableCell: options.inTableCell,
+            }),
+          )
+          .join('')
       : `<hp:run charPrIDRef="${CHAR_PR.NORMAL}"><hp:t/></hp:run>`;
 
   return `<hp:p id="${paraId}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="${pageBreakAttr}" columnBreak="0" merged="0">${secRun}${bodyRuns}</hp:p>`;
@@ -623,48 +918,168 @@ function buildTableXml(
   contentWidth: number,
   imageCtx?: ImageContext,
 ): { xml: string; nextParaId: number } {
-  const rowCnt = table.rows.length;
-  const colCnt = Math.max(1, ...table.rows.map((r) => r.length));
+  const defaultRowHeight = 2400;
+  const maxCellImageHeight = imageCtx
+    ? Math.max(4000, Math.round(imageCtx.maxHeightHwp * 0.45))
+    : 20000;
+
+  interface PlacedCell {
+    cell: TableCellData;
+    rowAddr: number;
+    colAddr: number;
+    colSpan: number;
+    rowSpan: number;
+  }
+
+  // Place cells onto a 2D occupancy grid so colspan/rowspan produce valid, non-overlapping HWPX coordinates
+  const occupied: boolean[][] = [];
+  const placedRows: PlacedCell[][] = [];
+  let maxCols = 1;
+
+  const ensureRow = (r: number) => {
+    while (occupied.length <= r) occupied.push([]);
+    while (placedRows.length <= r) placedRows.push([]);
+  };
+
+  for (let r = 0; r < table.rows.length; r += 1) {
+    ensureRow(r);
+    let c = 0;
+    for (const rawCell of table.rows[r]) {
+      while (occupied[r][c]) c += 1;
+      const colSpan = Math.max(1, rawCell.colSpan ?? 1);
+      const rowSpan = Math.max(1, rawCell.rowSpan ?? 1);
+
+      for (let dr = 0; dr < rowSpan; dr += 1) {
+        ensureRow(r + dr);
+        for (let dc = 0; dc < colSpan; dc += 1) {
+          occupied[r + dr][c + dc] = true;
+        }
+      }
+
+      placedRows[r].push({ cell: rawCell, rowAddr: r, colAddr: c, colSpan, rowSpan });
+      c += colSpan;
+      if (c > maxCols) maxCols = c;
+    }
+  }
+
+  const rowCnt = Math.max(1, placedRows.length);
+  const colCnt = Math.max(1, maxCols);
   const colWidth = Math.max(2000, Math.floor(contentWidth / colCnt));
   const tableWidth = colWidth * colCnt;
-  const defaultRowHeight = 2400;
+
+  // Fill any trailing uncovered slots with empty cells so every row covers all columns
+  for (let r = 0; r < rowCnt; r += 1) {
+    ensureRow(r);
+    for (let c = 0; c < colCnt; c += 1) {
+      if (!occupied[r][c]) {
+        occupied[r][c] = true;
+        placedRows[r].push({
+          cell: { runs: [], isHeader: false, align: 'left', colSpan: 1, rowSpan: 1 },
+          rowAddr: r,
+          colAddr: c,
+          colSpan: 1,
+          rowSpan: 1,
+        });
+      }
+    }
+    placedRows[r].sort((a, b) => a.colAddr - b.colAddr);
+  }
+
+  // Collapse completely empty rows (0 <hp:tc> cells, e.g. when rowSpan covers an entire row),
+  // because Hancom Office / Viewer rejects empty <hp:tr/> as a read error.
+  const keptRowIndices: number[] = [];
+  for (let r = 0; r < placedRows.length; r += 1) {
+    if (placedRows[r].length > 0) {
+      keptRowIndices.push(r);
+    }
+  }
+  const rowIndexMap = new Map<number, number>();
+  keptRowIndices.forEach((oldIdx, newIdx) => rowIndexMap.set(oldIdx, newIdx));
+
+  const finalRows: PlacedCell[][] = keptRowIndices.map((oldR) =>
+    placedRows[oldR].map((placed) => {
+      const newRowAddr = rowIndexMap.get(placed.rowAddr) ?? 0;
+      let newRowSpan = 0;
+      for (let dr = 0; dr < placed.rowSpan; dr += 1) {
+        if (rowIndexMap.has(placed.rowAddr + dr)) {
+          newRowSpan += 1;
+        }
+      }
+      return {
+        ...placed,
+        rowAddr: newRowAddr,
+        rowSpan: Math.max(1, newRowSpan),
+      };
+    }),
+  );
+
+  const finalRowCnt = Math.max(1, finalRows.length);
+
+  // Compute row heights based on embedded images so rows don't clip or distort
+  const rowHeights = new Array<number>(finalRowCnt).fill(defaultRowHeight);
+  for (const row of finalRows) {
+    for (const placed of row) {
+      const cellMaxImgW = Math.max(1500, colWidth * placed.colSpan - 1100);
+      let maxImgH = 0;
+      for (const run of placed.cell.runs) {
+        if (run.image) {
+          const { curH } = computeScaledPictureSize(run.image, cellMaxImgW, maxCellImageHeight);
+          if (curH > maxImgH) maxImgH = curH;
+        }
+      }
+      if (maxImgH > 0) {
+        const neededH = maxImgH + 560;
+        const spanEnd = Math.min(finalRowCnt, placed.rowAddr + placed.rowSpan);
+        const currentSpanH = rowHeights.slice(placed.rowAddr, spanEnd).reduce((a, b) => a + b, 0);
+        if (neededH > currentSpanH) {
+          rowHeights[spanEnd - 1] += neededH - currentSpanH;
+        }
+      }
+    }
+  }
+
+  const totalTableHeight = rowHeights.reduce((a, b) => a + b, 0);
+  const hasHeaderRow = finalRowCnt > 1 && finalRows[0].every((p) => p.cell.isHeader);
   let nextParaId = paraIdStart;
 
-  const rowsXml = table.rows
-    .map((row, rowIdx) => {
-      const cellsXml = Array.from({ length: colCnt }, (_, colIdx) => {
-        const cell: TableCellData = row[colIdx] ?? {
-          runs: [],
-          isHeader: rowIdx === 0,
-          align: 'left',
-        };
-        const borderFillId = cell.isHeader ? BORDER_FILL.TABLE_HEADER : BORDER_FILL.TABLE_CELL;
-        const paraPrId =
-          cell.align === 'center'
-            ? PARA_PR.TABLE_CENTER
-            : cell.align === 'right'
-              ? PARA_PR.TABLE_RIGHT
-              : PARA_PR.TABLE_LEFT;
-        const runs = cell.isHeader
-          ? cell.runs.map((r) => ({ ...r, charPrId: CHAR_PR.TABLE_HEADER }))
-          : cell.runs;
-        const paraXml = buildParagraphXml(nextParaId++, paraPrId, runs, {
-          imageCtx,
-          maxImageWidth: Math.max(1500, colWidth - 1100),
-        });
+  const rowsXml = finalRows
+    .map((row) => {
+      const cellsXml = row
+        .map((placed) => {
+          const { cell, colAddr, rowAddr, colSpan, rowSpan } = placed;
+          const borderFillId = cell.isHeader ? BORDER_FILL.TABLE_HEADER : BORDER_FILL.TABLE_CELL;
+          const paraPrId =
+            cell.align === 'center'
+              ? PARA_PR.TABLE_CENTER
+              : cell.align === 'right'
+                ? PARA_PR.TABLE_RIGHT
+                : PARA_PR.TABLE_LEFT;
+          const runs = cell.isHeader
+            ? cell.runs.map((r) => (r.image ? r : { ...r, charPrId: CHAR_PR.TABLE_HEADER }))
+            : cell.runs;
+          const cellWidth = colWidth * colSpan;
+          const spanEnd = Math.min(finalRowCnt, rowAddr + rowSpan);
+          const cellHeight = rowHeights.slice(rowAddr, spanEnd).reduce((a, b) => a + b, 0);
+          const paraXml = buildParagraphXml(nextParaId++, paraPrId, runs, {
+            imageCtx,
+            maxImageWidth: Math.max(1500, cellWidth - 1100),
+            maxImageHeight: maxCellImageHeight,
+            inTableCell: true,
+          });
 
-        return (
-          `<hp:tc name="" header="${cell.isHeader ? 1 : 0}" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="${borderFillId}">` +
-          `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">` +
-          paraXml +
-          `</hp:subList>` +
-          `<hp:cellAddr colAddr="${colIdx}" rowAddr="${rowIdx}"/>` +
-          `<hp:cellSpan colSpan="1" rowSpan="1"/>` +
-          `<hp:cellSz width="${colWidth}" height="${defaultRowHeight}"/>` +
-          `<hp:cellMargin left="510" right="510" top="280" bottom="280"/>` +
-          `</hp:tc>`
-        );
-      }).join('');
+          return (
+            `<hp:tc name="" header="${cell.isHeader ? 1 : 0}" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="${borderFillId}">` +
+            `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">` +
+            paraXml +
+            `</hp:subList>` +
+            `<hp:cellAddr colAddr="${colAddr}" rowAddr="${rowAddr}"/>` +
+            `<hp:cellSpan colSpan="${colSpan}" rowSpan="${rowSpan}"/>` +
+            `<hp:cellSz width="${cellWidth}" height="${cellHeight}"/>` +
+            `<hp:cellMargin left="510" right="510" top="280" bottom="280"/>` +
+            `</hp:tc>`
+          );
+        })
+        .join('');
 
       return `<hp:tr>${cellsXml}</hp:tr>`;
     })
@@ -673,8 +1088,8 @@ function buildTableXml(
   const tblXml =
     `<hp:p id="${nextParaId++}" paraPrIDRef="${PARA_PR.NORMAL}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">` +
     `<hp:run charPrIDRef="${CHAR_PR.NORMAL}">` +
-    `<hp:tbl id="${tableId}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="${rowCnt}" colCnt="${colCnt}" cellSpacing="0" borderFillIDRef="${BORDER_FILL.TABLE_CELL}" noAdjust="0">` +
-    `<hp:sz width="${tableWidth}" widthRelTo="ABSOLUTE" height="${rowCnt * defaultRowHeight}" heightRelTo="ABSOLUTE" protect="0"/>` +
+    `<hp:tbl id="${tableId}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="${hasHeaderRow ? 1 : 0}" rowCnt="${finalRowCnt}" colCnt="${colCnt}" cellSpacing="0" borderFillIDRef="${BORDER_FILL.TABLE_CELL}" noAdjust="0">` +
+    `<hp:sz width="${tableWidth}" widthRelTo="ABSOLUTE" height="${totalTableHeight}" heightRelTo="ABSOLUTE" protect="0"/>` +
     `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
     `<hp:outMargin left="0" right="0" top="280" bottom="400"/>` +
     `<hp:inMargin left="510" right="510" top="280" bottom="280"/>` +
@@ -1055,13 +1470,13 @@ function convertMarkdownToSection(
     sourceMap: images ?? {},
     bySource: new Map(),
     list: [],
-    nextPicId: 2000,
+    nextPicId: 200000,
     maxWidthHwp: dims.contentWidth,
     maxHeightHwp: Math.max(10000, dims.height - dims.marginTop - dims.marginBottom - 4000),
   };
 
   let nextParaId = 1;
-  let nextTableId = 1000;
+  let nextTableId = 100000;
   let attachedSecPr = false;
   const secPrXml = buildSecPrXml(dims);
 
@@ -1211,30 +1626,55 @@ function convertMarkdownToSection(
       const trimmed = token.content.trim();
       if (/^(?:<!--\s*page-?break\s*-->|\\pagebreak|<div\s+class=["']page-break["']\s*>\s*<\/div>)$/i.test(trimmed)) {
         pendingPageBreak = true;
-      } else {
-        const imgs = extractImgTagsFromHtml(token.content);
-        for (const img of imgs) {
-          const registered = registerEmbeddedImage(img.src, imageCtx);
-          if (registered) {
-            pushParagraph(
-              PARA_PR.NORMAL,
-              [
-                {
-                  text: '',
-                  charPrId: CHAR_PR.NORMAL,
-                  image: {
-                    imageId: registered.id,
-                    widthPx: registered.widthPx,
-                    heightPx: registered.heightPx,
-                    alt: img.alt,
-                  },
-                },
-              ],
-              pendingPageBreak,
-            );
-            pendingPageBreak = false;
+        continue;
+      }
+
+      // If this HTML block contains a <table> (even split across blank lines into subsequent html_blocks),
+      // collect the full <table>...</table> markup and render it as a real HWPX table preserving text & images.
+      if (/<table\b/i.test(trimmed)) {
+        let htmlBuf = token.content;
+        const countOpen = (s: string) => (s.match(/<table\b/gi) ?? []).length;
+        const countClose = (s: string) => (s.match(/<\/table\s*>/gi) ?? []).length;
+        let depth = countOpen(htmlBuf) - countClose(htmlBuf);
+
+        while (depth > 0 && i + 1 < tokens.length) {
+          const next = tokens[i + 1];
+          if (next.type === 'html_block') {
+            htmlBuf += `\n${next.content}`;
+            depth += countOpen(next.content) - countClose(next.content);
+            i += 1;
+          } else if (next.type === 'inline') {
+            htmlBuf += `\n${next.content}`;
+            depth += countOpen(next.content) - countClose(next.content);
+            i += 1;
+          } else {
+            i += 1;
           }
         }
+
+        const parsedTable = parseHtmlTableToTableData(htmlBuf, imageCtx);
+        if (parsedTable && parsedTable.rows.length > 0) {
+          if (!attachedSecPr) {
+            pushParagraph(PARA_PR.NORMAL, []);
+          }
+          const tableResult = buildTableXml(nextTableId++, nextParaId, parsedTable, dims.contentWidth, imageCtx);
+          blocks.push(tableResult.xml);
+          nextParaId = tableResult.nextParaId;
+          for (const r of parsedTable.rows) {
+            plainLines.push(
+              r.map((c) => c.runs.map((run) => (run.image ? `[이미지: ${run.image.alt}]` : run.text)).join('')).join('\t'),
+            );
+          }
+          pendingPageBreak = false;
+          continue;
+        }
+      }
+
+      // Generic HTML block (e.g. <p align="center"><img .../></p> or <div>text + img</div>)
+      const runs = parseHtmlInlineToRuns(token.content, CHAR_PR.NORMAL, imageCtx);
+      if (runs.length > 0) {
+        pushParagraph(PARA_PR.NORMAL, runs, pendingPageBreak);
+        pendingPageBreak = false;
       }
       continue;
     }

@@ -160,4 +160,90 @@ describe('buildHwpxArchive', () => {
     expect(sectionXml).toContain('binaryItemIDRef="image1"');
     expect(sectionXml).toContain('[이미지: 누락 (./missing.png)]');
   });
+
+  it('preserves HTML tables containing images, text, colspan/rowspan, and blank lines', () => {
+    const md = [
+      '<table>',
+      '  <thead>',
+      '    <tr><th>항목</th><th colspan="2">내용</th></tr>',
+      '  </thead>',
+      '',
+      '  <tbody>',
+      '    <tr><td rowspan="2">묶음</td><td><img src="./pic.png" alt="사진" /></td><td>설명 <b>굵게</b></td></tr>',
+      '    <tr><td>두번째</td><td>하단 텍스트</td></tr>',
+      '  </tbody>',
+      '</table>',
+    ].join('\n');
+
+    const bytes = buildHwpxArchive({
+      markdown: md,
+      title: '표 테스트',
+      images: {
+        './pic.png': {
+          data: TINY_PNG,
+          ext: 'png',
+          mimeType: 'image/png',
+          widthPx: 600,
+          heightPx: 400,
+        },
+      },
+    });
+
+    const entries = parseZipEntries(bytes);
+    expect(entries.has('BinData/image1.png')).toBe(true);
+
+    const sectionXml = entries.get('Contents/section0.xml')?.content ?? '';
+    const tblMatches = sectionXml.match(/<hp:tbl /g) ?? [];
+    expect(tblMatches.length).toBe(1);
+    expect(sectionXml).toContain('rowCnt="3" colCnt="3"');
+    expect(sectionXml).toContain('colSpan="2" rowSpan="1"');
+    expect(sectionXml).toContain('colSpan="1" rowSpan="2"');
+    expect(sectionXml).toContain('<hp:pic ');
+    expect(sectionXml).toContain('binaryItemIDRef="image1"');
+    expect(sectionXml).toContain('설명 ');
+    expect(sectionXml).toContain('굵게');
+    expect(sectionXml).toContain('하단 텍스트');
+    expect(sectionXml).toContain('<hp:outMargin left="0" right="0" top="0" bottom="0"/>');
+  });
+
+  it('keeps markdown pipe table rows intact and sizes row height for embedded images', () => {
+    const md = [
+      '| 항목 | 이미지 | 설명 |',
+      '| --- | --- | --- |',
+      '| 1 | ![a](./a.png) | 첫째 |',
+      '| 2 | ![b](./b.png) | 둘째 |',
+    ].join('\n');
+
+    const bytes = buildHwpxArchive({
+      markdown: md,
+      images: {
+        './a.png': { data: TINY_PNG, ext: 'png', mimeType: 'image/png', widthPx: 400, heightPx: 300 },
+        './b.png': { data: TINY_PNG, ext: 'png', mimeType: 'image/png', widthPx: 400, heightPx: 200 },
+      },
+    });
+
+    const entries = parseZipEntries(bytes);
+    const sectionXml = entries.get('Contents/section0.xml')?.content ?? '';
+    const tblMatches = sectionXml.match(/<hp:tbl /g) ?? [];
+    expect(tblMatches.length).toBe(1);
+    expect(sectionXml).toContain('rowCnt="3" colCnt="3"');
+    expect(sectionXml).toContain('repeatHeader="1"');
+    expect((sectionXml.match(/<hp:pic /g) ?? []).length).toBe(2);
+    // Table height should be much larger than hardcoded 3 * 2400 = 7200 because rows contain tall images
+    const tblHeightMatch = sectionXml.match(/<hp:tbl\b[^>]*>[\s\S]*?<hp:sz width="\d+" widthRelTo="ABSOLUTE" height="(\d+)"/);
+    expect(Number(tblHeightMatch?.[1] ?? 0)).toBeGreaterThan(15000);
+  });
+
+  it('collapses empty <hp:tr/> rows created when rowSpan covers an entire trailing row', () => {
+    const md = '<table><tr><th colspan="3" rowspan="2">■ 교과편성연계표</th></tr></table>';
+    const bytes = buildHwpxArchive({ markdown: md });
+    const entries = parseZipEntries(bytes);
+    const sectionXml = entries.get('Contents/section0.xml')?.content ?? '';
+
+    expect(sectionXml).toContain('rowCnt="1" colCnt="3"');
+    expect(sectionXml).toContain('colSpan="3" rowSpan="1"');
+    expect(sectionXml).toContain('repeatHeader="0"');
+    expect(sectionXml).not.toContain('<hp:tr></hp:tr>');
+    expect(sectionXml).not.toContain('<hp:tr/>');
+  });
 });
