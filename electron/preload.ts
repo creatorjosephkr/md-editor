@@ -27,6 +27,8 @@ const api: ElectronAPI = {
   },
   loadAppState: () => ipcRenderer.invoke('state:load'),
   saveAppState: (partialState: Partial<AppPersistedState>) => ipcRenderer.invoke('state:save', partialState),
+  checkForUpdates: () => ipcRenderer.invoke('app:check-updates'),
+  openDownloadAndQuit: (url: string) => ipcRenderer.invoke('app:open-download-and-quit', url),
   printDocument: (payload: Omit<PrintPayload, 'includeCssPageHeaders'>) =>
     ipcRenderer.invoke('print:execute', payload),
   exportPdf: (payload: Omit<PrintPayload, 'includeCssPageHeaders'>) =>

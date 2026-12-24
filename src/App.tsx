@@ -8,6 +8,7 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
+import { UpdateModal } from './components/UpdateModal';
 import {
   buildDocumentHtmlFragment,
   buildStandaloneHtmlDocument,
@@ -16,7 +17,7 @@ import {
 import { renderMarkdown } from './lib/markdown';
 import { useAppStore } from './store/useAppStore';
 import type { TocItem } from './types/document';
-import type { MenuAction } from './types/electron';
+import type { MenuAction, UpdateInfo } from './types/electron';
 
 function getDirname(filePath: string | null): string | null {
   if (!filePath) return null;
@@ -41,6 +42,7 @@ export function App() {
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [editorCopied, setEditorCopied] = useState<boolean>(false);
   const [previewCopied, setPreviewCopied] = useState<boolean>(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const dragDepthRef = useRef<number>(0);
   const lastFocusedPaneRef = useRef<'editor' | 'preview'>('editor');
 
@@ -57,6 +59,21 @@ export function App() {
     () => resolveDocumentTitle(rendered, activeTab.name),
     [rendered, activeTab.name],
   );
+
+  // Check GitHub Releases for app updates once on startup
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api) return;
+    let active = true;
+    void api.checkForUpdates().then((info) => {
+      if (active && info) {
+        setUpdateInfo(info);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handlePrint = useCallback(async () => {
     if (!window.electronAPI) {
@@ -576,6 +593,16 @@ export function App() {
         >
           {store.toast.message}
         </div>
+      )}
+
+      {/* Update Available Modal */}
+      {updateInfo && (
+        <UpdateModal
+          updateInfo={updateInfo}
+          uiTheme={store.uiTheme}
+          onDownload={(url) => void window.electronAPI?.openDownloadAndQuit(url)}
+          onClose={() => setUpdateInfo(null)}
+        />
       )}
 
       {/* Drag & Drop File Overlay */}

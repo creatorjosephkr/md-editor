@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { FileTreeNode } from '../src/types/document';
 import type { AppPersistedState } from '../src/types/electron';
 import { DEFAULT_PRINT_SETTINGS } from '../src/types/print';
+import { checkForAppUpdate } from './updateService';
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdx', '.txt']);
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'bmp'];
@@ -339,6 +340,24 @@ export function registerIpcHandlers(): void {
     } catch {
       // Ignore invalid URLs
     }
+  });
+
+  ipcMain.handle('app:check-updates', async () => {
+    return checkForAppUpdate();
+  });
+
+  ipcMain.handle('app:open-download-and-quit', async (_event, url: string) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        await shell.openExternal(url);
+      }
+    } catch {
+      // Ignore invalid URLs
+    }
+    setTimeout(() => {
+      app.quit();
+    }, 150);
   });
 
   ipcMain.handle('state:load', async () => {

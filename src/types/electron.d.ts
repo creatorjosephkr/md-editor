@@ -30,6 +30,15 @@ export interface PrintOperationResult {
   error?: string;
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  releaseTitle: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+}
+
 export type MenuAction =
   | 'new-file'
   | 'open-file'
@@ -64,6 +73,8 @@ export interface ElectronAPI {
   getPathForFile: (file: File) => string;
   loadAppState: () => Promise<AppPersistedState>;
   saveAppState: (partialState: Partial<AppPersistedState>) => Promise<AppPersistedState>;
+  checkForUpdates: () => Promise<UpdateInfo | null>;
+  openDownloadAndQuit: (url: string) => Promise<void>;
   printDocument: (payload: Omit<PrintPayload, 'includeCssPageHeaders'>) => Promise<PrintOperationResult>;
   exportPdf: (payload: Omit<PrintPayload, 'includeCssPageHeaders'>) => Promise<PrintOperationResult>;
   getPrintPayload: (jobId: string) => Promise<PrintPayload | null>;
