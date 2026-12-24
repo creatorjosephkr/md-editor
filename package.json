@@ -1,7 +1,7 @@
 {
   "name": "md-viewer",
   "productName": "먹(Meok)",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "마크다운(MD) 에디터",
   "type": "module",
   "main": "dist-electron/main.cjs",
@@ -32,6 +32,10 @@
       "icon": "assets/icon.icns",
       "artifactName": "${productName}-${version}-macOS-${arch}.${ext}",
       "category": "public.app-category.productivity",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "target": [
         "dmg",
         "zip"

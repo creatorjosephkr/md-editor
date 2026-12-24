@@ -2,9 +2,21 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
+function hasDeveloperIdCertificate() {
+  try {
+    const out = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+      encoding: 'utf8',
+    });
+    return out.includes('Developer ID Application:');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Localizes macOS CFBundleDisplayName to "먹(Meok)" while keeping internal bundle/helper
- * executables pure ASCII ("Meok"), and applies ad-hoc deep codesigning when unsigned.
+ * executables pure ASCII ("Meok"), and applies ad-hoc deep codesigning only when no
+ * Developer ID certificate is available.
  */
 module.exports = async function afterPack(context) {
   if (context.electronPlatformName !== 'darwin') {
@@ -22,7 +34,11 @@ module.exports = async function afterPack(context) {
     await fs.writeFile(path.join(lprojDir, 'InfoPlist.strings'), stringsContent, 'utf8');
   }
 
-  if (!process.env.CSC_LINK) {
+  const shouldAdHocSign =
+    !process.env.CSC_LINK &&
+    (process.env.CSC_IDENTITY_AUTO_DISCOVERY === 'false' || !hasDeveloperIdCertificate());
+
+  if (shouldAdHocSign) {
     execFileSync('codesign', ['--force', '--deep', '--sign', '-', appPath], {
       stdio: 'inherit',
     });
